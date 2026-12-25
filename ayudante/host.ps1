@@ -4,7 +4,7 @@
 # Compatible with Windows PowerShell 5.1 (no PowerShell 7 syntax).
 
 $ErrorActionPreference = 'Stop'
-$HelperVersion = '0.4.0'
+$HelperVersion = '0.7.0'
 
 $Here = $PSScriptRoot
 $IsWin = [System.Environment]::OSVersion.Platform -eq 'Win32NT'
@@ -56,6 +56,17 @@ function Get-DownloadsDir {
     } catch {}
   }
   return (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads')
+}
+
+# Folder for a request: Downloads, or the subfolder the extension asks for ("Falcon/youtube.com").
+# Each part is cleaned, so the result can never leave Downloads.
+function Get-TargetDir($req) {
+  $dir = Get-DownloadsDir
+  foreach ($part in ([string]$req.folder -split '[\\/]')) {
+    $name = ($part -replace '[:*?"<>|%\x00-\x1f]', ' ').Trim().TrimEnd('.', ' ')
+    if ($name) { $dir = Join-Path $dir $name }
+  }
+  return $dir
 }
 
 # Windows command-line quoting: double the backslashes that precede a quote, escape the quote.
@@ -127,7 +138,7 @@ function Invoke-Info($req) {
 
 # --- download: runs yt-dlp, reports progress, stops it if Chrome disconnects ---
 function Invoke-Download($req) {
-  $outDir = Get-DownloadsDir
+  $outDir = Get-TargetDir $req
   $tmpl = '%(title).150B [%(id)s].%(ext)s'
   if ($req.filename) { $tmpl = ($req.filename -replace '[\\/:*?"<>|%]', ' ') + '.%(ext)s' }
   # A live recording is cut when the user stops it, so keep it as MPEG-TS, which plays even when cut.
@@ -193,7 +204,9 @@ function Invoke-Download($req) {
   }
   $proc.WaitForExit()
   if ($proc.ExitCode -eq 0 -and $file) {
-    Send-Message @{ type = 'done'; file = $file }
+    $size = $null
+    try { $size = (Get-Item -LiteralPath $file).Length } catch {}
+    Send-Message @{ type = 'done'; file = $file; size = $size }
   } else {
     $err = ($errTask.Result -split "`n" | Where-Object { $_ -match 'ERROR' } | Select-Object -Last 1)
     if (-not $err) { $err = "yt-dlp terminó con código $($proc.ExitCode)." }
@@ -207,7 +220,7 @@ function Invoke-Ping {
   $ff = Test-Path (Join-Path $FfmpegDir $(if ($IsWin) { 'ffmpeg.exe' } else { 'ffmpeg' }))
   if (-not $ff -and -not $IsWin) { $ff = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue) }
   $deno = Test-Path (Join-Path $Here 'deno.exe')
-  Send-Message @{ type = 'pong'; version = $HelperVersion; ytdlp = $v; ffmpeg = $ff; deno = $deno; downloads = (Get-DownloadsDir) }
+  Send-Message @{ type = 'pong'; version = $HelperVersion; ytdlp = $v; ffmpeg = $ff; deno = $deno; downloads = (Get-DownloadsDir); folders = $true }
 }
 
 function Invoke-Update {
@@ -218,13 +231,15 @@ function Invoke-Update {
 }
 
 function Invoke-Open($req) {
-  if (-not $IsWin) { Send-Message @{ type = 'ok' }; return }
-  if ($req.file -and (Test-Path -LiteralPath $req.file)) {
-    Start-Process explorer.exe -ArgumentList ('/select,"' + $req.file + '"')
-  } else {
-    Start-Process explorer.exe -ArgumentList ('"' + (Get-DownloadsDir) + '"')
+  # "found" tells the extension whether the file is still where it was saved.
+  $found = [bool]($req.file -and (Test-Path -LiteralPath $req.file))
+  if ($IsWin) {
+    $dir = Get-TargetDir $req
+    if (-not (Test-Path -LiteralPath $dir)) { $dir = Get-DownloadsDir }
+    if ($found) { Start-Process explorer.exe -ArgumentList ('/select,"' + $req.file + '"') }
+    else { Start-Process explorer.exe -ArgumentList ('"' + $dir + '"') }
   }
-  Send-Message @{ type = 'ok' }
+  Send-Message @{ type = 'ok'; found = $found }
 }
 
 try {
