@@ -5,6 +5,8 @@
 // The service worker sets the page's Referer/Origin with session rules before calling us.
 
 import { Input, UrlSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, Conversion } from "mediabunny";
+import { parseMpd, downloadDash } from "./dash.js";
+import { parseMaster, recordLive } from "./live.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
@@ -56,18 +58,27 @@ async function probe({ url, kind }) {
       const child = await fetch(out.children[0], { credentials: "include" }).catch(() => null);
       if (child?.ok) out.live = !/#EXT-X-ENDLIST/.test(await child.text());
     }
-    if (out.live) return out; // reading a live stream's tracks would wait for it to end
+    if (out.live) {
+      // Reading a live stream's tracks would wait for it to end: take qualities from the playlist.
+      if (out.isMaster) {
+        const res2 = await fetch(url, { credentials: "include" });
+        out.qualities = parseMaster(await res2.text(), res2.url).map((v, index) => ({ index, width: v.width, height: v.height, bitrate: v.bandwidth }));
+        if (out.qualities[0]) ({ width: out.width, height: out.height } = out.qualities[0]);
+      }
+      return out;
+    }
   }
   if (kind === "dash") {
     const res = await fetch(url, { credentials: "include" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const xml = await res.text();
-    out.live = /type="dynamic"/.test(xml);
-    const d = /mediaPresentationDuration="P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/.exec(xml);
-    if (d) out.duration = (+d[1] || 0) * 86400 + (+d[2] || 0) * 3600 + (+d[3] || 0) * 60 + (+d[4] || 0);
-    const heights = [...xml.matchAll(/<Representation[^>]*\sheight="(\d+)"/g)].map((m) => +m[1]);
-    out.qualities = [...new Set(heights)].sort((a, b) => b - a).map((h, i) => ({ index: i, height: h, width: null }));
-    if (out.qualities[0]) out.height = out.qualities[0].height;
+    const m = parseMpd(await res.text(), res.url);
+    out.live = m.live;
+    out.drm = m.drm;
+    out.duration = m.duration || null;
+    const seen = new Set();
+    out.qualities = m.video.filter((v) => !seen.has(v.height) && seen.add(v.height)).map((v, index) => ({ index, width: v.width, height: v.height, bitrate: v.bandwidth }));
+    if (out.qualities[0]) ({ width: out.width, height: out.height } = out.qualities[0]);
+    if (!m.video.length && m.audio.length) out.audioOnly = true;
     return out;
   }
   const input = new Input({ source: new UrlSource(url, sourceOptions), formats: ALL_FORMATS });
@@ -194,6 +205,42 @@ async function downloadHls({ jobId, url, quality }) {
   return finishJobFile(jobId, handle, "video/mp4");
 }
 
+// Runs a job that writes into its OPFS file; on failure removes every file of the job.
+async function runJob(jobId, mime, work) {
+  const { root, handle, writable } = await openJobFile(jobId);
+  const abort = new AbortController();
+  running.set(jobId, { cancel: () => abort.abort(), abort });
+  let extra;
+  try {
+    extra = await work({ root, jobName: `job-${jobId}`, writable, signal: abort.signal, report: (d) => report(jobId, d) });
+    if (!writable.locked) await writable.close(); // a StreamTarget closes it itself
+  } catch (e) {
+    if (!writable.locked) await writable.abort().catch(() => {});
+    for await (const name of root.keys()) if (name.startsWith(`job-${jobId}`)) await root.removeEntry(name).catch(() => {});
+    throw abort.signal.aborted ? new Error("Cancelado") : e;
+  } finally {
+    running.delete(jobId);
+  }
+  return { ...(await finishJobFile(jobId, handle, mime(extra))), ...extra };
+}
+
+function downloadDashJob({ jobId, url, height }) {
+  return runJob(jobId, () => "video/mp4", (ctx) => downloadDash({ url, height, ...ctx }));
+}
+
+// Stopping a recording is not an error: the file recorded so far is kept.
+function recordLiveJob({ jobId, url, height }) {
+  return runJob(jobId, (r) => (r.ext === "mp4" ? "video/mp4" : "video/mp2t"), async (ctx) => {
+    const signal = ctx.signal;
+    const stop = new AbortController();
+    running.get(jobId).cancel = () => stop.abort(); // "cancel" = stop and keep
+    const r = await recordLive({ url, height, ...ctx, signal: stop.signal });
+    if (signal.aborted) throw new Error("Cancelado");
+    if (!r.bytes) throw new Error("No se grabó nada.");
+    return r;
+  });
+}
+
 async function cleanup({ jobId }) {
   const u = blobUrls.get(jobId);
   if (u) URL.revokeObjectURL(u);
@@ -214,7 +261,7 @@ async function cancel({ jobId }) {
   for await (const name of root.keys()) if (name.startsWith("job-")) await root.removeEntry(name).catch(() => {});
 })();
 
-const handlers = { probe, fetch: fetchToFile, hls: downloadHls, cleanup, cancel };
+const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel };
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.target !== "offscreen") return;

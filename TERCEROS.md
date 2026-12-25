@@ -14,6 +14,6 @@ La MPL-2.0 permite combinar la librería con código MIT. La parte de Mediabunny
 
 `ayudante/install.ps1` descarga estos programas de sus páginas oficiales. No forman parte de este repositorio ni de sus versiones publicadas.
 
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-- [FFmpeg](https://github.com/yt-dlp/FFmpeg-Builds), compilación GPL
-- [Deno](https://github.com/denoland/deno)
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp), Unlicense
+- [FFmpeg](https://github.com/yt-dlp/FFmpeg-Builds), compilación GPL-3.0
+- [Deno](https://github.com/denoland/deno), MIT

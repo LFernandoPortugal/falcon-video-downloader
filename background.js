@@ -379,10 +379,10 @@ async function downloadInOffscreen(item, saveAs, quality) {
   const ruleIds = await addHeaderRules(item, true);
   let res;
   try {
-    res =
-      item.kind === "hls"
-        ? await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null })
-        : await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
+    if (item.live) res = await offscreen({ type: "live", jobId, url: item.url, height: q?.height || 0 });
+    else if (item.kind === "dash") res = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0 });
+    else if (item.kind === "hls") res = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null });
+    else res = await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
   } finally {
     await removeHeaderRules(ruleIds);
     jobKeys.delete(jobId);
@@ -393,7 +393,8 @@ async function downloadInOffscreen(item, saveAs, quality) {
     return null;
   }
   setProgress(item.key, "Guardando…", jobId);
-  const filename = buildFilename(item, item.kind === "hls" ? q : null);
+  let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
+  if (res.ext) filename = filename.replace(/\.[^.]+$/, `.${res.ext}`);
   const id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" });
   jobs.set(id, { item, saveAs, mode: "blob", jobId });
   return id;
@@ -405,7 +406,11 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (!key) return;
   const mb = (n) => (n / 1048576).toFixed(1);
   let text;
-  if (msg.percent != null) text = `Descargando ${msg.percent}%`;
+  if (msg.recorded != null) {
+    const t = msg.recorded, mm = Math.floor(t / 60), ss = String(t % 60).padStart(2, "0");
+    text = `Grabando… ${mm}:${ss} · ${mb(msg.bytes || 0)} MB`;
+  } else if (msg.stage === "merging") text = "Uniendo audio y video…";
+  else if (msg.percent != null) text = `Descargando ${msg.percent}%`;
   else if (msg.total) text = `Descargando ${Math.floor((100 * msg.done) / msg.total)}%`;
   else text = `Descargando ${mb(msg.done)} MB`;
   setProgress(key, text, msg.jobId);
@@ -589,6 +594,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         return { ok: true };
       }
       const jobId = progress.get(msg.key)?.jobId;
+      if (item?.live && jobId) {
+        setProgress(msg.key, "Deteniendo y guardando…", jobId); // the recording so far is saved
+        await offscreen({ type: "cancel", jobId }).catch(() => {});
+        return { ok: true };
+      }
       if (jobId) await offscreen({ type: "cancel", jobId }).catch(() => {});
       setProgress(msg.key, null);
       return { ok: true };
@@ -597,14 +607,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       if (!item) return { ok: false, error: "El video ya no está en la lista." };
       try {
         if (item.kind === "dash" || item.live) {
-          if (!helperStatus?.ok && !(await checkHelper()).ok) return { ok: false, error: "Este formato necesita el ayudante para Windows." };
-          const q = item.qualities?.find((x) => x.index === msg.quality) || item.qualities?.[0];
-          helperDownload(item.key, {
-            url: item.url,
-            headers: helperHeaders(item),
-            height: q?.height || 0,
-            live: !!item.live,
-            filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
+          if (item.drm) return { ok: false, error: "Este video está protegido con DRM y no se puede descargar." };
+          // In the browser first; if that fails and the helper is installed, let yt-dlp try.
+          downloadInOffscreen(item, msg.saveAs, msg.quality).catch(async () => {
+            if (!(await checkHelper()).ok) return;
+            const q = item.qualities?.find((x) => x.index === msg.quality) || item.qualities?.[0];
+            helperDownload(item.key, {
+              url: item.url,
+              headers: helperHeaders(item),
+              height: q?.height || 0,
+              live: !!item.live,
+              filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
+            });
           });
           return { ok: true, background: true };
         }
