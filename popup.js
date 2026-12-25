@@ -74,6 +74,7 @@ function renderHelper(helper) {
   if (helper.ok) {
     el.className = "ok";
     el.textContent = `Ayudante conectado · yt-dlp ${helper.ytdlp || "?"}`;
+    if (helper.updating) el.textContent += " · actualizando…";
     if (!helper.deno) el.textContent += " · falta Deno (YouTube puede fallar)";
   } else {
     el.className = "missing";
@@ -256,7 +257,7 @@ async function refresh(force) {
   const p = res?.page;
   const sig = JSON.stringify([
     items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved]),
-    res?.helper?.ok, res?.update, res?.pageUrl, p && [p.state, p.progress, p.saved, p.url],
+    res?.helper?.ok, res?.helper?.ytdlp, res?.helper?.updating, res?.update, res?.pageUrl, p && [p.state, p.progress, p.saved, p.url],
   ]);
   if (sig === lastSig && !force) return; // avoid redrawing (and closing menus) when nothing changed
   lastSig = sig;

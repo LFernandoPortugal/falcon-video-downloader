@@ -11,13 +11,16 @@ document.querySelector("#check").addEventListener("click", async () => {
     result.style.color = "var(--warn)";
   }
 });
+async function showLastCheck() {
+  const { lastCheck } = (await chrome.runtime.sendMessage({ type: "ytdlpState" })) || {};
+  if (lastCheck) document.querySelector("#last").textContent = `Última revisión: ${new Date(lastCheck).toLocaleString("es", { dateStyle: "medium", timeStyle: "short" })}.`;
+}
 document.querySelector("#update").addEventListener("click", async () => {
   const out = document.querySelector("#uresult");
   out.textContent = " Actualizando…";
-  try {
-    const r = await chrome.runtime.sendNativeMessage(HELPER, { type: "update" });
-    out.textContent = " " + (r.output || "Hecho.").split("\n").pop();
-  } catch (e) {
-    out.textContent = ` Error: ${e.message}`;
-  }
+  const r = await chrome.runtime.sendMessage({ type: "updateYtdlp" }).catch((e) => ({ error: e.message }));
+  if (!r?.ok) out.textContent = ` Error: ${r?.error || "no se pudo actualizar"}`;
+  else out.textContent = r.updated ? ` ✓ Actualizado a la versión ${r.updated}.` : ` ✓ Ya tienes la última versión (${r.version || "?"}).`;
+  showLastCheck();
 });
+showLastCheck();
