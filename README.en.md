@@ -1,0 +1,86 @@
+<p align="center">
+  <img src="docs/banner-en.webp" alt="Falcon Video Downloader: download the videos on the page you are watching, in one click" width="100%" />
+</p>
+
+<p align="center">
+  <a href="README.md">Español</a> · <b>English</b>
+</p>
+
+# Falcon Video Downloader
+
+A free, open source Chrome extension that finds the videos on the page you are watching and downloads them in one click. No accounts, no limits, no telemetry.
+
+**[Download the zip](https://github.com/LFernandoPortugal/falcon-video-downloader/archive/refs/heads/main.zip)** · [How to install it](#install) · [How to use it](#use)
+
+![The extension's window over a page with a video: it lists three files with their duration, resolution and a download button](docs/captura.webp)
+
+> The extension's interface is in Spanish for now. This page gives the name of each button with its meaning.
+
+## What it does
+
+- Detects video and audio files (MP4, WebM, MKV, MOV, MP3, M4A and more), HLS (`.m3u8`) and DASH (`.mpd`).
+- Shows the duration and resolution, and groups the qualities of one video in a single row.
+- Downloads HLS and DASH in the quality you choose and joins them into an MP4 inside the browser, without re-encoding. HLS with AES-128 encryption works too.
+- Records live streams (HLS): press **Grabar** (Record), then ■ to stop and save.
+
+All of that works without installing anything else. Only YouTube, other sites that need yt-dlp, and MP3 audio extraction require the [optional Windows helper](#windows-helper-optional).
+
+| Download in the quality you choose | Record live streams |
+|:---:|:---:|
+| <img src="docs/descarga.webp" alt="An HLS video downloading at 1080p, 38% done" width="400" /> | <img src="docs/en-vivo.webp" alt="A live stream being recorded, with the button to stop and save" width="400" /> |
+
+It does not download DRM-protected videos (Netflix, Disney+ and similar).
+
+## Install
+
+1. Download the [latest version as a zip](https://github.com/LFernandoPortugal/falcon-video-downloader/archive/refs/heads/main.zip) and extract it to a folder you will keep.
+2. In Chrome, open `chrome://extensions` and turn on **Developer mode** (top right).
+3. Click **Load unpacked** and choose the folder that contains `manifest.json`.
+4. Pin the orange icon to the toolbar with the puzzle piece button.
+
+### Update
+
+When there is a new version, the icon shows an arrow (↑) and the window shows a notice. Press **Actualizar** (Update) and follow the steps: download the zip, replace the files in the folder and reload. Press ✕ to stop seeing the notice for that version.
+
+Versions 0.4.0 and earlier do not show the notice. If you have one of those, replace the files and press the extension's reload button (↻) in `chrome://extensions`.
+
+## Use
+
+1. Open a page and **play the video** for a few seconds.
+2. The icon shows how many videos it found.
+3. Open the window and press **Descargar** (Download). The ⋯ menu has **Guardar como…** (Save as…) and **Copiar enlace** (Copy link).
+
+## Windows helper (optional)
+
+You only need it for **YouTube**, for other sites that yt-dlp reads from the page address, and to **extract audio as MP3**. It is also a fallback if a DASH video or a live stream fails in the browser.
+
+Open the `ayudante` subfolder and double-click `Instalar ayudante.bat`. It downloads [yt-dlp](https://github.com/yt-dlp/yt-dlp), ffmpeg and Deno (about 200 MB) to `%LOCALAPPDATA%\FalconDL`, without administrator rights. To remove it, use `Desinstalar ayudante.bat`.
+
+## Permissions and privacy
+
+The extension asks for access to all sites because it looks for videos on any page you open. What it detects stays in your browser: there is no server of ours, and no data about what you watch is sent.
+
+Once a day, the extension reads this repository's `manifest.json` on GitHub to check for a new version. It is a normal read of a public file: GitHub sees your IP address, as with any visit.
+
+## Development
+
+It is JavaScript with no framework. Only `offscreen.js` is compiled; the steps are in [src/COMPILAR.md](src/COMPILAR.md) (in Spanish).
+
+| File | Purpose |
+|---|---|
+| `background.js` | Detects videos and coordinates downloads |
+| `popup.html`, `popup.js`, `popup.css` | The extension's window |
+| `update.js`, `actualizar.html`, `actualizar.js` | New version notice and update steps |
+| `src/offscreen.src.js` | Reads the videos and joins HLS into MP4 |
+| `src/dash.js`, `src/live.js` | Downloads DASH and records live streams |
+| `ayudante/` | Optional Windows helper |
+
+Bug reports and ideas are welcome in [Issues](https://github.com/LFernandoPortugal/falcon-video-downloader/issues), in Spanish or English.
+
+## Responsible use
+
+Only download content that is yours, free to use, or that you have permission for, and respect each site's terms.
+
+## License
+
+[MIT](LICENSE). Includes Mediabunny, under the MPL-2.0 license; see [TERCEROS.md](TERCEROS.md) (in Spanish).
