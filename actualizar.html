@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Actualizar · Falcon Video Downloader</title>
+  <link rel="stylesheet" href="popup.css" />
+  <style>
+    body { width: auto; max-height: none; max-width: 680px; margin: 40px auto; padding: 0 24px; font-size: 15px; line-height: 1.6; }
+    h1 { font-size: 24px; margin-bottom: 4px; }
+    li { margin: 14px 0; } .dim { color: var(--dim); }
+    code { background: var(--card); padding: 2px 6px; border-radius: 4px; }
+    #result.ok { color: var(--ok); } #result.err { color: var(--warn); }
+  </style>
+</head>
+<body>
+  <h1>Actualizar la extensión</h1>
+  <p id="versions" class="dim"></p>
+  <p id="result" hidden></p>
+  <ol id="steps" hidden>
+    <li>Descarga la versión nueva y descomprímela.<br />
+      <button id="zip">Descargar el zip</button></li>
+    <li>Entra en la carpeta <code>falcon-video-downloader-main</code>, copia todo su contenido y pégalo en la carpeta desde la que cargaste la extensión. Acepta reemplazar los archivos.<br />
+      <span class="dim">¿No recuerdas qué carpeta es? Abre <code>chrome://extensions</code>, pulsa <b>Detalles</b> en Falcon Video Downloader y mira <b>Fuente</b>.</span></li>
+    <li>Espera a que terminen las descargas y grabaciones de la extensión, y recárgala.<br />
+      <button id="reload">Ya reemplacé los archivos, recargar</button></li>
+  </ol>
+  <script src="actualizar.js" type="module"></script>
+</body>
+</html>

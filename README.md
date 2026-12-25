@@ -20,7 +20,11 @@ No descarga videos protegidos con DRM (Netflix, Disney+ y similares).
 3. Pulsa **Cargar descomprimida** y elige la carpeta que contiene `manifest.json`.
 4. Fija el icono naranja en la barra con el botón de la pieza de rompecabezas.
 
-Para actualizar, reemplaza los archivos de la carpeta y pulsa el botón de recargar (↻) de la extensión en `chrome://extensions`.
+### Actualizar
+
+Cuando hay una versión nueva, el icono muestra una flecha (↑) y la ventana un aviso. Pulsa **Actualizar** y sigue los pasos: descargar el zip, reemplazar los archivos de la carpeta y recargar. Con ✕ dejas de ver el aviso de esa versión.
+
+Si tienes la 0.4.0 o una anterior, que todavía no avisan, reemplaza los archivos y pulsa el botón de recargar (↻) de la extensión en `chrome://extensions`.
 
 ## Usar
 
@@ -36,7 +40,9 @@ Abre la subcarpeta `ayudante` y haz doble clic en `Instalar ayudante.bat`. Desca
 
 ## Permisos y privacidad
 
-La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos a terceros.
+La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos sobre lo que ves.
+
+Una vez al día, la extensión lee el `manifest.json` de este repositorio en GitHub para saber si hay una versión nueva. Es una lectura normal de un archivo público: GitHub ve tu dirección IP, como en cualquier visita.
 
 ## Desarrollo
 
@@ -46,6 +52,7 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 |---|---|
 | `background.js` | Detecta los videos y coordina las descargas |
 | `popup.html`, `popup.js`, `popup.css` | Ventana de la extensión |
+| `update.js`, `actualizar.html`, `actualizar.js` | Aviso de versión nueva y pasos para actualizar |
 | `src/offscreen.src.js` | Lee los videos y une HLS en MP4 |
 | `src/dash.js`, `src/live.js` | Descarga DASH y graba transmisiones en vivo |
 | `ayudante/` | Ayudante opcional para Windows |
