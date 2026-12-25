@@ -13,7 +13,7 @@ No descarga videos protegidos con DRM (Netflix, Disney+ y similares).
 
 ## Instalar
 
-1. Descarga el zip de la [última versión](https://github.com/LFernandoPortugal/falcon-video-downloader/releases/latest) y descomprímelo en una carpeta que no vayas a borrar.
+1. Descarga la [última versión en zip](https://github.com/LFernandoPortugal/falcon-video-downloader/archive/refs/heads/main.zip) y descomprímela en una carpeta que no vayas a borrar.
 2. En Chrome abre `chrome://extensions` y activa **Modo de desarrollador** (arriba a la derecha).
 3. Pulsa **Cargar descomprimida** y elige la carpeta que contiene `manifest.json`.
 4. Fija el icono naranja en la barra con el botón de la pieza de rompecabezas.
