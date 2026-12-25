@@ -12,7 +12,8 @@
     "storage",
     "tabs",
     "offscreen",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -21,6 +22,15 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "minimum_chrome_version": "127",
   "action": {
     "default_title": "Falcon Video Downloader",
     "default_popup": "popup.html",
