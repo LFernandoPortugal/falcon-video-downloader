@@ -31,6 +31,8 @@ All of that works without installing anything else. Only YouTube, other sites th
 | Download in the quality you choose | Record live streams |
 |:---:|:---:|
 | <img src="docs/descarga.webp" alt="An HLS video downloading at 1080p, 38% done" width="400" /> | <img src="docs/en-vivo.webp" alt="A live stream being recorded, with the button to stop and save" width="400" /> |
+| **Check what you already downloaded** | **Choose where files are saved** |
+| <img src="docs/historial.webp" alt="Download history, with buttons to open the folder or the page of each video" width="400" /> | <img src="docs/ajustes.webp" alt="Settings: folder inside Downloads, one subfolder per site, and history" width="400" /> |
 
 It does not download DRM-protected videos (Netflix, Disney+ and similar).
 
