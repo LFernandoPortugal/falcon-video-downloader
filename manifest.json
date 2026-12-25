@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Falcon Video Downloader",
+  "short_name": "FalconDL",
+  "version": "0.3.0",
+  "description": "Detecta los videos de la página y los descarga con un clic.",
+  "permissions": [
+    "webRequest",
+    "webNavigation",
+    "downloads",
+    "declarativeNetRequest",
+    "storage",
+    "tabs",
+    "offscreen",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Falcon Video Downloader",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAp48MjxLA6BUckR0bFTIhW5s6FVuzNJ42DH6DEDkGb6piAEhe9Zit+L9wJ5+lESFVcl51vwDujO3ZK17RJFgQrBphu92z1o18YDj6FmMjq4IElOZkPLPRYJpmepnv7r+sSKtyZoKWz0oMnLP5Lskg0oDXw1uWsT0W0Uf4uRBeE31a/VV6eVe+4XDYz2fiSrgna6/szNzZ+GLhWjafEDLsc/MhUlKq9zymGzaoxcq9QxLaZIPoNkIOdVCyJJaFBTLoC1WIyuC69tpVJ8LNZxkrbCWNO9iORfP9WznH5ggr0Nyyh5F/j+HtRZpUiBePw8Qc/z6sG3c233TsLZh1wT2A3wIDAQAB"
+}

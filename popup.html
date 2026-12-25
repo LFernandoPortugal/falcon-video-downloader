@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="" />
+    <h1>Videos en esta página</h1>
+    <button id="clear" class="ghost" title="Vaciar la lista">Limpiar</button>
+  </header>
+  <section id="page" hidden>
+    <div class="page-head">
+      <span class="badge page-badge">PÁGINA</span>
+      <span class="page-title"></span>
+    </div>
+    <div class="page-body"></div>
+  </section>
+  <main id="list"></main>
+  <div id="empty" hidden>
+    <p><strong>Todavía no hay videos.</strong></p>
+    <p>Reproduce el video en la página y vuelve a abrir esta ventana.</p>
+  </div>
+  <footer id="status"></footer>
+  <div id="helper"></div>
+  <template id="row">
+    <div class="item">
+      <div class="info">
+        <div class="name"></div>
+        <div class="meta">
+          <span class="badge"></span>
+          <span class="duration"></span>
+          <span class="res"></span>
+          <span class="size"></span>
+        </div>
+        <div class="source"></div>
+        <div class="progress" hidden></div>
+      </div>
+      <div class="actions">
+        <select class="quality" hidden title="Calidad"></select>
+        <button class="dl">Descargar</button>
+        <button class="cancel ghost" hidden title="Cancelar">✕</button>
+        <button class="more ghost" title="Más opciones">⋯</button>
+      </div>
+      <div class="menu" hidden>
+        <button class="saveas ghost">Guardar como…</button>
+        <button class="copy ghost">Copiar enlace</button>
+      </div>
+    </div>
+  </template>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

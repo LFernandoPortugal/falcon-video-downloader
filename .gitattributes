@@ -1,0 +1,4 @@
+# Los scripts de Windows necesitan CRLF; se guardan tal cual.
+*.bat -text
+*.ps1 -text
+offscreen.js -diff linguist-generated

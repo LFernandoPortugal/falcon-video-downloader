@@ -1,0 +1,14 @@
+{
+  "name": "falcon-video-downloader",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Extensión de Chrome que detecta los videos de la página y los descarga con un clic.",
+  "license": "MIT",
+  "scripts": {
+    "build": "esbuild src/offscreen.src.js --bundle --format=esm --minify-syntax --minify-whitespace --target=chrome120 --legal-comments=eof --outfile=offscreen.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "mediabunny": "1.66.8"
+  }
+}

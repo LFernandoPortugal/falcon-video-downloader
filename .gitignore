@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.zip
+
+# Claves privadas: nunca deben subirse
+*.pem
+*.key
+*.crx
+private/
+.env*

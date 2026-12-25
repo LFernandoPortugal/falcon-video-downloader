@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Instalar el ayudante · Falcon Video Downloader</title>
+  <link rel="stylesheet" href="popup.css" />
+  <style>
+    body { width: auto; max-height: none; max-width: 680px; margin: 40px auto; padding: 0 24px; font-size: 15px; line-height: 1.6; }
+    h1 { font-size: 24px; margin-bottom: 4px; } h2 { font-size: 17px; margin-top: 28px; }
+    code { background: var(--card); padding: 2px 6px; border-radius: 4px; }
+    li { margin: 6px 0; } .dim { color: var(--dim); }
+    #check { margin-top: 8px; } #result { margin-left: 10px; }
+  </style>
+</head>
+<body>
+  <h1>Instalar el ayudante para Windows</h1>
+  <p class="dim">El ayudante es un pequeño programa en tu PC que usa <b>yt-dlp</b> y <b>ffmpeg</b>. Con él la extensión puede bajar videos de YouTube y de miles de sitios más, videos DASH y transmisiones en vivo. No necesita permisos de administrador.</p>
+
+  <h2>Pasos</h2>
+  <ol>
+    <li>Abre la carpeta donde descomprimiste la extensión y entra en la subcarpeta <code>ayudante</code>.</li>
+    <li>Haz doble clic en <code>Instalar ayudante.bat</code>.<br />
+      <span class="dim">Si Windows muestra "Windows protegió tu PC", pulsa <b>Más información</b> y luego <b>Ejecutar de todas formas</b>.</span></li>
+    <li>Espera a que termine: descarga yt-dlp, ffmpeg y Deno (unos 200 MB en total) en <code>%LOCALAPPDATA%\FalconDL</code>.</li>
+    <li>Vuelve aquí y pulsa el botón de abajo para comprobar.</li>
+  </ol>
+  <button id="check">Comprobar el ayudante</button><span id="result"></span>
+
+  <h2>Mantenerlo al día</h2>
+  <p>YouTube cambia a menudo. Si un video deja de bajar, actualiza yt-dlp:</p>
+  <button id="update" class="ghost">Actualizar yt-dlp</button><span id="uresult" class="dim"></span>
+
+  <h2>Desinstalar</h2>
+  <p>Doble clic en <code>Desinstalar ayudante.bat</code> en la misma carpeta.</p>
+  <script src="ayudante.js" type="module"></script>
+</body>
+</html>
