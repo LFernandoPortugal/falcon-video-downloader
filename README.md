@@ -1,6 +1,18 @@
+<p align="center">
+  <img src="docs/banner-es.webp" alt="Falcon Video Downloader: descarga los videos de la página que estás viendo, con un clic" width="100%" />
+</p>
+
+<p align="center">
+  <b>Español</b> · <a href="README.en.md">English</a>
+</p>
+
 # Falcon Video Downloader
 
 Extensión de Chrome, libre y de código abierto, que detecta los videos de la página que estás viendo y los descarga con un clic. Sin cuentas, sin límites y sin telemetría.
+
+**[Descargar el zip](https://github.com/LFernandoPortugal/falcon-video-downloader/archive/refs/heads/main.zip)** · [Cómo instalarla](#instalar) · [Cómo usarla](#usar)
+
+![Ventana de la extensión sobre una página con un video: muestra tres archivos con su duración, su resolución y el botón Descargar](docs/captura.webp)
 
 ## Qué hace
 
@@ -13,6 +25,10 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 - Guarda todo en una carpeta dentro de Descargas (`Falcon`, o la que elijas en **Ajustes**), con una subcarpeta por sitio si quieres.
 
 Todo eso funciona sin instalar nada más. Solo YouTube, otros sitios que necesitan yt-dlp y el audio en MP3 requieren el [ayudante opcional para Windows](#ayudante-para-windows-opcional).
+
+| Descarga en la calidad que elijas | Graba transmisiones en vivo |
+|:---:|:---:|
+| <img src="docs/descarga.webp" alt="Descarga de un video HLS a 1080p, al 38 %" width="400" /> | <img src="docs/en-vivo.webp" alt="Grabación de una transmisión en vivo, con el botón para detener y guardar" width="400" /> |
 
 No descarga videos protegidos con DRM (Netflix, Disney+ y similares).
 
