@@ -29,6 +29,8 @@ Todo eso funciona sin instalar nada más. Solo YouTube, otros sitios que necesit
 | Descarga en la calidad que elijas | Graba transmisiones en vivo |
 |:---:|:---:|
 | <img src="docs/descarga.webp" alt="Descarga de un video HLS a 1080p, al 38 %" width="400" /> | <img src="docs/en-vivo.webp" alt="Grabación de una transmisión en vivo, con el botón para detener y guardar" width="400" /> |
+| **Consulta lo que ya bajaste** | **Elige dónde se guarda** |
+| <img src="docs/historial.webp" alt="Historial de descargas, con botones para abrir la carpeta o la página de cada video" width="400" /> | <img src="docs/ajustes.webp" alt="Ajustes: carpeta dentro de Descargas, subcarpeta por sitio e historial" width="400" /> |
 
 No descarga videos protegidos con DRM (Netflix, Disney+ y similares).
 
