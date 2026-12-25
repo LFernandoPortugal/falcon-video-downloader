@@ -86,6 +86,11 @@ function renderHelper(helper) {
   }
 }
 
+function renderUpdate(update) {
+  $("#update").hidden = !update || update.dismissed;
+  if (update) $(".update-text").textContent = `Hay una versión nueva: ${update.latest} (tienes la ${update.current}).`;
+}
+
 function renderPage(page, pageUrl) {
   const box = $("#page");
   const body = box.querySelector(".page-body");
@@ -251,10 +256,11 @@ async function refresh(force) {
   const p = res?.page;
   const sig = JSON.stringify([
     items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved]),
-    res?.helper?.ok, res?.pageUrl, p && [p.state, p.progress, p.saved, p.url],
+    res?.helper?.ok, res?.update, res?.pageUrl, p && [p.state, p.progress, p.saved, p.url],
   ]);
   if (sig === lastSig && !force) return; // avoid redrawing (and closing menus) when nothing changed
   lastSig = sig;
+  renderUpdate(res?.update);
   renderHelper(res?.helper);
   renderPage(p, res?.pageUrl);
   render(items);
@@ -267,11 +273,18 @@ $("#clear").addEventListener("click", async () => {
   refresh(true);
 });
 
+$(".update-how").addEventListener("click", () => chrome.tabs.create({ url: chrome.runtime.getURL("actualizar.html") }));
+$(".update-skip").addEventListener("click", async () => {
+  await send({ type: "dismissUpdate" });
+  refresh(true);
+});
+
 (async () => {
   const forced = new URLSearchParams(location.search).get("tab"); // for testing outside the popup
   const [tab] = forced ? [{ id: Number(forced) }] : await chrome.tabs.query({ active: true, currentWindow: true });
   tabId = tab?.id ?? null;
   await refresh();
+  send({ type: "checkUpdate" }); // the list shows the notice when it arrives
   const helper = await send({ type: "helperStatus" });
   if (helper?.ok) await send({ type: "analyze" }); // automatic on YouTube
   refresh(true);

@@ -1,6 +1,8 @@
 // Falcon Video Downloader: service worker.
 // Detects media responses per tab, reads their duration/quality, and downloads them on request.
 
+import { UPDATE_HOST, availableUpdate, checkForUpdate, dismissUpdate } from "./update.js";
+
 const VIDEO_EXT = ["mp4", "m4v", "webm", "mkv", "mov", "flv", "avi", "3gp", "ogv", "wmv"];
 const AUDIO_EXT = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac", "weba"];
 const SEGMENT_EXT = ["ts", "m4s", "m2ts", "cmfv", "cmfa"];
@@ -105,8 +107,8 @@ function samePlaylist(a, b) {
 
 function updateBadge(tabId) {
   const n = visibleItems(tabId).length;
-  chrome.action.setBadgeText({ tabId, text: n ? String(n) : "" }).catch(() => {});
-  chrome.action.setBadgeBackgroundColor({ tabId, color: "#e8452f" }).catch(() => {});
+  chrome.action.setBadgeText({ tabId, text: n ? String(n) : null }).catch(() => {}); // null: show the update mark, if any
+  if (n) chrome.action.setBadgeBackgroundColor({ tabId, color: "#e8452f" }).catch(() => {});
 }
 
 // Hide quality/audio playlists that already belong to a master playlist in the same tab.
@@ -252,7 +254,7 @@ async function addHeaderRules(item, general) {
   const base = { action: { type: "modifyHeaders", requestHeaders: set } };
   const cond = { tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ["xmlhttprequest", "media", "other"] };
   const rules = [{ ...base, id: newRuleId(), priority: 2, condition: { ...cond, requestDomains: [new URL(item.url).hostname] } }];
-  if (general) rules.push({ ...base, id: newRuleId(), priority: 1, condition: cond });
+  if (general) rules.push({ ...base, id: newRuleId(), priority: 1, condition: { ...cond, excludedRequestDomains: [UPDATE_HOST] } });
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ addRules: rules });
     return rules.map((r) => r.id);
@@ -531,6 +533,29 @@ function helperHeaders(item) {
   return out;
 }
 
+// ---------- New version notice ----------
+
+// A mark on the icon for tabs without videos; the video count wins where there is one.
+async function showUpdateMark() {
+  const update = await availableUpdate();
+  const on = update && !update.dismissed;
+  await chrome.action.setBadgeText({ text: on ? "↑" : "" });
+  await chrome.action.setBadgeBackgroundColor({ color: "#2f6fe8" });
+  await chrome.action.setTitle({ title: on ? `Falcon Video Downloader: hay una versión nueva (${update.latest})` : chrome.runtime.getManifest().action.default_title });
+}
+
+async function refreshUpdate() {
+  await checkForUpdate();
+  await showUpdateMark();
+}
+
+// After the reload button in actualizar.html: show whether the new files were loaded.
+chrome.storage.local.get("showUpdateResult").then(async ({ showUpdateResult }) => {
+  if (!showUpdateResult) return;
+  await chrome.storage.local.remove("showUpdateResult");
+  chrome.tabs.create({ url: chrome.runtime.getURL("actualizar.html?reloaded") });
+});
+
 // ---------- Popup messages ----------
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
@@ -548,11 +573,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       return {
         items,
         helper: helperStatus,
+        update: await availableUpdate(),
         pageUrl: tab?.url || "",
         page: page ? { ...page, key: pageKey, progress: progress.get(pageKey)?.text || null, saved: savedFiles.get(pageKey) || null } : null,
       };
     }
     if (msg.type === "helperStatus") return checkHelper();
+    if (msg.type === "checkUpdate") {
+      await refreshUpdate();
+      return { ok: true };
+    }
+    if (msg.type === "dismissUpdate") {
+      await dismissUpdate();
+      await showUpdateMark();
+      return { ok: true };
+    }
     if (msg.type === "clear") {
       clearTab(msg.tabId);
       pageInfo.delete(msg.tabId);
@@ -638,3 +673,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
 });
 
 checkHelper();
+refreshUpdate().catch((e) => console.warn("update notice failed", e));
