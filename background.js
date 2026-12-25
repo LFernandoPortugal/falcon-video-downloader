@@ -2,6 +2,8 @@
 // Detects media responses per tab, reads their duration/quality, and downloads them on request.
 
 import { UPDATE_HOST, availableUpdate, checkForUpdate, dismissUpdate } from "./update.js";
+import * as library from "./library.js";
+import { fmtWhen } from "./format.js";
 import { isUpdatingYtdlp, updateYtdlp, ytdlpState } from "./ytdlp.js";
 
 const VIDEO_EXT = ["mp4", "m4v", "webm", "mkv", "mov", "flv", "avi", "3gp", "ogv", "wmv"];
@@ -147,6 +149,7 @@ async function addMedia(tabId, item) {
       const tab = await chrome.tabs.get(tabId);
       item.title = tab.title || "";
       item.pageUrl = tab.url || item.pageUrl;
+      item.incognito = tab.incognito;
     } catch {}
     list.set(item.key, item);
     queueProbe(tabId, item);
@@ -342,19 +345,38 @@ function buildFilename(item, quality) {
 }
 
 // Some systems reject names with accents or symbols: fall back to plain ASCII.
-function asciiName(name) {
-  const ext = name.split(".").pop();
-  const plain = name.normalize("NFD").replace(/[^\x20-\x7e]/g, "").replace(/\s+/g, " ").trim();
-  return /^[^.]/.test(plain) ? plain : `video.${ext}`;
+function asciiPath(path) {
+  const parts = path.split("/").map((p) => p.normalize("NFD").replace(/[^\x20-\x7e]/g, "").replace(/\s+/g, " ").trim());
+  const name = parts.pop();
+  return [...parts.filter(Boolean), /^[^.]/.test(name) ? name : `video.${path.split(".").pop()}`].join("/");
 }
 
-async function startDownload(opts) {
+// Saves into the chosen folder and, when it finishes, into the history.
+async function startDownload(opts, item, height) {
+  const folder = await library.targetFolder(item.pageUrl);
+  const filename = folder ? `${folder}/${opts.filename}` : opts.filename;
+  let id;
   try {
-    return await chrome.downloads.download(opts);
+    id = await chrome.downloads.download({ ...opts, filename });
   } catch (e) {
     if (!/filename/i.test(String(e.message))) throw e;
-    return chrome.downloads.download({ ...opts, filename: asciiName(opts.filename) });
+    id = await chrome.downloads.download({ ...opts, filename: asciiPath(filename) });
   }
+  library.trackDownload(id, historyEntry(item, height));
+  return id;
+}
+
+function historyEntry(item, height) {
+  return {
+    key: item.key,
+    title: (item.kind === "direct" && item.serverName) || item.title || item.fileName,
+    pageUrl: item.pageUrl,
+    media: item.media,
+    quality: height ? `${height}p` : "",
+    duration: item.live ? null : item.duration || null,
+    live: !!item.live,
+    incognito: !!item.incognito,
+  };
 }
 
 // downloadId -> { item, saveAs, mode: "direct" | "blob", jobId }
@@ -371,7 +393,7 @@ function setProgress(key, text, jobId) {
 
 // 1) Direct files: let Chrome download the URL itself (fast, resumable, in Chrome's download bar).
 async function downloadDirect(item, saveAs) {
-  const id = await startDownload({ url: item.url, filename: buildFilename(item), saveAs: !!saveAs, conflictAction: "uniquify" });
+  const id = await startDownload({ url: item.url, filename: buildFilename(item), saveAs: !!saveAs, conflictAction: "uniquify" }, item, item.height);
   jobs.set(id, { item, saveAs, mode: "direct" });
   return id;
 }
@@ -401,7 +423,7 @@ async function downloadInOffscreen(item, saveAs, quality) {
   setProgress(item.key, "Guardando…", jobId);
   let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
   if (res.ext) filename = filename.replace(/\.[^.]+$/, `.${res.ext}`);
-  const id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" });
+  const id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" }, item, res.height || q?.height || item.height);
   jobs.set(id, { item, saveAs, mode: "blob", jobId });
   return id;
 }
@@ -428,6 +450,7 @@ const RETRY_ERRORS = /^(SERVER_FORBIDDEN|SERVER_UNAUTHORIZED|SERVER_BAD_CONTENT|
 chrome.downloads.onChanged.addListener(async (delta) => {
   const job = jobs.get(delta.id);
   const state = delta.state?.current;
+  if (state === "complete") library.finishDownload(delta.id);
   if (!job || (state !== "complete" && state !== "interrupted")) return;
   jobs.delete(delta.id);
   if (job.mode === "blob") {
@@ -479,7 +502,7 @@ async function downloadStream(item, saveAs, quality) {
       height: q?.height || 0,
       live: !!item.live,
       filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
-    });
+    }, historyEntry(item, q?.height));
   }
 }
 
@@ -508,17 +531,17 @@ async function readPage(url, headers) {
 
 // tabId -> { url, state: "loading" | "ready" | "error", info, error }
 const pageInfo = new Map();
-// progress key -> { port, live, end } (to cancel)
+// progress key -> { port, live, entry, end }: to cancel, with the entry for the history
 const helperPorts = new Map();
 // progress key -> saved file path
 const savedFiles = new Map();
 
 const AUTO_ANALYZE = [/(^|\.)youtube\.com$/, /^youtu\.be$/];
 
-async function analyzePage(tabId, url) {
+async function analyzePage(tabId, url, incognito) {
   const cur = pageInfo.get(tabId);
   if (cur && cur.url === url && cur.state !== "error") return cur;
-  const entry = { url, state: "loading" };
+  const entry = { url, incognito, state: "loading" };
   pageInfo.set(tabId, entry);
   try {
     entry.info = await readPage(url);
@@ -531,13 +554,16 @@ async function analyzePage(tabId, url) {
 }
 
 // Sites change and break yt-dlp: after an error, update it and try once more.
-async function helperDownload(key, req) {
-  if (!(await runHelperDownload(key, req)).failed) return;
+// `entry` describes the video for the history.
+async function helperDownload(key, req, entry) {
+  setProgress(key, "Preparando…");
+  entry.folder = req.folder = await library.targetFolder(entry.pageUrl);
+  if (!(await runHelperDownload(key, req, entry)).failed) return;
   const error = progress.get(key)?.text;
   setProgress(key, "Buscando una versión nueva de yt-dlp…");
   const updated = await updatedAfterError();
   if (!progress.has(key)) return; // cancelled meanwhile
-  if (updated) await runHelperDownload(key, req);
+  if (updated) await runHelperDownload(key, req, entry);
   else setProgress(key, error);
 }
 
@@ -546,12 +572,25 @@ function pageRequest(url, info, { mode, height = 0, headers } = {}) {
   return { url, headers, height, mode, live: info.isLive, filename: safeName(info.title || "video") + tag };
 }
 
+function pageEntry(url, info, { mode, height = 0, incognito } = {}) {
+  return {
+    key: `page:${library.pageId(url)}`,
+    title: info.title || "Video",
+    pageUrl: url,
+    media: mode === "audio" ? "audio" : "video",
+    quality: mode === "audio" ? "MP3" : height ? `${height}p` : "",
+    duration: info.isLive ? null : info.duration || null,
+    live: !!info.isLive,
+    incognito: !!incognito,
+  };
+}
+
 // Resolves when it ends: { failed: true } only if yt-dlp gave an error.
-function runHelperDownload(key, req) {
+function runHelperDownload(key, req, entry) {
   return new Promise((resolve) => {
     const port = chrome.runtime.connectNative(HELPER);
     let failed = false;
-    helperPorts.set(key, { port, live: !!req.live, end: () => resolve({ failed: false }) });
+    helperPorts.set(key, { port, live: !!req.live, entry, end: () => resolve({ failed: false }) });
     savedFiles.delete(key);
     setProgress(key, req.live ? "Grabando…" : "Preparando…");
     let finished = false;
@@ -564,6 +603,7 @@ function runHelperDownload(key, req) {
         finished = true;
         savedFiles.set(key, m.file);
         setProgress(key, "Listo ✓");
+        library.addEntry({ ...entry, file: m.file, size: m.size || null });
       } else if (m.type === "error") {
         finished = failed = true;
         setProgress(key, `Error: ${m.error}`);
@@ -619,6 +659,33 @@ chrome.storage.local.get("showUpdateResult").then(async ({ showUpdateResult }) =
   await chrome.storage.local.remove("showUpdateResult");
   chrome.tabs.create({ url: chrome.runtime.getURL("actualizar.html?reloaded") });
 });
+
+// ---------- History ----------
+
+library.settlePending().catch((e) => console.warn("pending downloads check failed", e));
+
+// The previous download of a listed video, for the "already downloaded" note.
+async function repeatOf(history, video) {
+  const h = library.findRepeat(history, video);
+  if (!h) return null;
+  const record = await library.chromeRecord(h);
+  return { id: h.id, time: h.time, quality: h.quality, missing: record?.exists === false };
+}
+
+// Shows the file in its folder. Chrome can do it for its own downloads; the helper, for any file.
+async function openEntry(entry) {
+  const record = await library.chromeRecord(entry);
+  if (record && record.exists !== false) {
+    chrome.downloads.show(record.id);
+    return { ok: true };
+  }
+  if (!record && (await checkHelper()).ok) {
+    const r = await helperCall({ type: "open", file: entry.file || null, folder: entry.folder || "" });
+    return { ok: true, missing: !!entry.file && r?.found === false };
+  }
+  chrome.downloads.showDefaultFolder();
+  return { ok: true, missing: true };
+}
 
 // ---------- Right click: "Descargar con Falcon" ----------
 
@@ -725,6 +792,7 @@ async function itemFromUrl(tab, url, info, sure) {
   const item = {
     key: mediaKey(url, kind, null), url, kind, media, ext, mime, size: null, serverName: null, fileName,
     headers: { referer: new URL(from).origin + "/" }, pageUrl: tab.url, frameId: info.frameId, time: Date.now(),
+    incognito: tab.incognito,
   };
   if (kind === "direct") {
     // A link points to another file: name it after the file, not after this page.
@@ -735,9 +803,21 @@ async function itemFromUrl(tab, url, info, sure) {
   return tabs.get(tab.id)?.get(item.key) || item;
 }
 
-async function downloadItem(tabId, item) {
+// A right click starts at once, so a repeated video asks first. tabId -> what to do if the user says yes
+const repeatRequests = new Map();
+
+async function askIfRepeated(tabId, video, run) {
+  const repeat = await repeatOf(await library.getHistory(), video);
+  if (!repeat || repeat.missing) return false;
+  repeatRequests.set(tabId, run);
+  await notice(tabId, `Ya descargaste este video (${fmtWhen(repeat.time)}).`, "err", { type: "downloadAgain", label: "Descargar otra vez" });
+  return true;
+}
+
+async function downloadItem(tabId, item, again = false) {
   if (item.drm) return notice(tabId, "Este video está protegido con DRM y no se puede descargar.", "err");
   if (isBusy(progress.get(item.key)?.text)) return notice(tabId, "Este video ya se está descargando.", "ok");
+  if (!again && (await askIfRepeated(tabId, item, () => downloadItem(tabId, item, true)))) return;
   if (item.kind === "direct") {
     await downloadDirect(item, false);
     return notice(tabId, "Descarga iniciada. Mírala en las descargas de Chrome.", "ok");
@@ -747,22 +827,24 @@ async function downloadItem(tabId, item) {
 }
 
 // Reads a page with yt-dlp and downloads its video in the best quality. False if there is none.
-async function downloadPage(tab, url, headers) {
+async function downloadPage(tab, url, headers, again = false) {
   const key = `page:${url}`;
   if (isBusy(progress.get(key)?.text)) {
     await notice(tab.id, "Este video ya se está descargando.", "ok");
     return true;
   }
+  const video = { key: `page:${library.pageId(url)}` };
+  if (!again && (await askIfRepeated(tab.id, video, () => downloadPage(tab, url, headers, true)))) return true;
   await notice(tab.id, "Buscando el video…");
   let info;
   if (url === tab.url) {
-    const page = await analyzePage(tab.id, url); // shared with the popup
+    const page = await analyzePage(tab.id, url, tab.incognito); // shared with the popup
     await waitUntil(() => page.state !== "loading", 90000);
     info = page.info;
   } else info = await readPage(url, headers).catch(() => null);
   // Without formats it is a list of videos (a channel, a home page): don't download them all.
   if (!info || !(info.heights?.length || info.hasAudio || info.isLive)) return false;
-  await followOnPage(tab.id, key, helperDownload(key, pageRequest(url, info, { headers })), info.isLive);
+  await followOnPage(tab.id, key, helperDownload(key, pageRequest(url, info, { headers }), pageEntry(url, info, { incognito: tab.incognito })), info.isLive);
   return true;
 }
 
@@ -842,9 +924,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
     await restored;
     if (msg.type === "list") {
+      const history = await library.getHistory();
       const items = visibleItems(msg.tabId)
         .sort((a, b) => (b.duration || 0) - (a.duration || 0) || (b.size || 0) - (a.size || 0))
         .map((i) => ({ ...i, progress: progress.get(i.key)?.text || null, saved: savedFiles.get(i.key) || null }));
+      for (const i of items) i.repeat = await repeatOf(history, i);
       const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
       let page = pageInfo.get(msg.tabId);
       if (page && page.url !== tab?.url) page = null; // the tab moved to another video
@@ -854,7 +938,15 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         helper: helperStatus && { ...helperStatus, updating: isUpdatingYtdlp() },
         update: await availableUpdate(),
         pageUrl: tab?.url || "",
-        page: page ? { ...page, key: pageKey, progress: progress.get(pageKey)?.text || null, saved: savedFiles.get(pageKey) || null } : null,
+        page: page
+          ? {
+              ...page,
+              key: pageKey,
+              progress: progress.get(pageKey)?.text || null,
+              saved: savedFiles.get(pageKey) || null,
+              repeat: await repeatOf(history, { key: `page:${library.pageId(page.url)}`, pageUrl: page.url, duration: page.info?.duration, live: page.info?.isLive }),
+            }
+          : null,
       };
     }
     if (msg.type === "helperStatus") {
@@ -877,6 +969,35 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       await showUpdateMark();
       return { ok: true };
     }
+    if (msg.type === "downloadAgain") {
+      const run = repeatRequests.get(msg.tabId);
+      repeatRequests.delete(msg.tabId);
+      // Only a page can turn out to have no video: then run() gives false.
+      run?.().then(
+        (done) => done === false && notice(msg.tabId, "No encontré ningún video.", "err"),
+        (e) => notice(msg.tabId, `Error: ${e.message || e}`, "err")
+      );
+      return { ok: true };
+    }
+    if (msg.type === "history") {
+      const history = await library.getHistory();
+      const records = await Promise.all(history.map(library.chromeRecord));
+      return { entries: history.map((h, i) => ({ ...h, missing: records[i]?.exists === false })) };
+    }
+    if (msg.type === "openHistory") {
+      const entry = (await library.getHistory()).find((h) => h.id === msg.id);
+      return entry ? openEntry(entry) : { ok: false, error: "Esa descarga ya no está en el historial." };
+    }
+    if (msg.type === "removeHistory") {
+      await library.removeEntry(msg.id);
+      return { ok: true };
+    }
+    if (msg.type === "clearHistory") {
+      await library.clearHistory();
+      return { ok: true };
+    }
+    if (msg.type === "settings") return library.getSettings();
+    if (msg.type === "saveSettings") return library.saveSettings(msg.settings);
     if (msg.type === "clear") {
       clearTab(msg.tabId);
       pageInfo.delete(msg.tabId);
@@ -887,19 +1008,22 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       if (!/^https?:/.test(tab.url || "")) return { ok: false, error: "Esta página no se puede analizar." };
       if (!msg.force && !AUTO_ANALYZE.some((re) => re.test(new URL(tab.url).hostname))) return { ok: true, skipped: true };
       if (msg.force && pageInfo.get(msg.tabId)?.url === tab.url) pageInfo.delete(msg.tabId);
-      analyzePage(msg.tabId, tab.url);
+      analyzePage(msg.tabId, tab.url, tab.incognito);
       return { ok: true };
     }
     if (msg.type === "pageDownload") {
       const page = pageInfo.get(msg.tabId);
       if (page?.state !== "ready") return { ok: false, error: "Primero analiza la página." };
       const key = `page:${page.url}`;
-      helperDownload(key, pageRequest(page.url, page.info, { mode: msg.mode, height: msg.height || 0 }));
-      return { ok: true, background: true };
+      const opts = { mode: msg.mode, height: msg.height || 0 };
+      helperDownload(key, pageRequest(page.url, page.info, opts), pageEntry(page.url, page.info, { ...opts, incognito: page.incognito }));
+      return { ok: true, background: true, folder: await library.targetFolder(page.url) };
     }
     if (msg.type === "openFile") {
       const file = savedFiles.get(msg.key);
-      await helperCall({ type: "open", file: typeof file === "string" ? file : null }).catch(() => {});
+      const page = pageInfo.get(msg.tabId);
+      const pageUrl = /^page:/.test(msg.key) ? page?.url : tabs.get(msg.tabId)?.get(msg.key)?.pageUrl;
+      await helperCall({ type: "open", file: typeof file === "string" ? file : null, folder: await library.targetFolder(pageUrl) }).catch(() => {});
       return { ok: true };
     }
     const item = tabs.get(msg.tabId)?.get(msg.key);
@@ -908,7 +1032,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       if (helperJob) {
         const { live } = helperJob;
         setProgress(msg.key, live ? "Grabación detenida ✓" : null);
-        if (live) savedFiles.set(msg.key, true); // the recording stays in Downloads
+        if (live) {
+          savedFiles.set(msg.key, true); // the recording stays in its folder
+          library.addEntry(helperJob.entry);
+        }
         return { ok: true };
       }
       const jobId = progress.get(msg.key)?.jobId;

@@ -15,6 +15,12 @@
     <button class="update-how">Actualizar</button>
     <button class="update-skip ghost" title="No avisar más de esta versión">✕</button>
   </div>
+  <nav>
+    <button data-view="videos" class="on">Videos</button>
+    <button data-view="history">Historial</button>
+    <button data-view="settings">Ajustes</button>
+  </nav>
+  <div id="view-videos">
   <section id="page" hidden>
     <div class="page-head">
       <span class="badge page-badge">PÁGINA</span>
@@ -29,6 +35,24 @@
   </div>
   <footer id="status"></footer>
   <div id="helper"></div>
+  </div>
+  <div id="view-history" hidden>
+    <div class="tools">
+      <input id="history-search" type="search" placeholder="Buscar por título o sitio" aria-label="Buscar en el historial" />
+      <button id="history-clear" class="ghost">Vaciar</button>
+    </div>
+    <div id="history-status" class="note" role="status"></div>
+    <div id="history-list"></div>
+  </div>
+  <form id="view-settings" hidden>
+    <label for="folder">Carpeta dentro de Descargas</label>
+    <input id="folder" type="text" maxlength="200" placeholder="Vacío: directamente en Descargas" autocomplete="off" spellcheck="false" />
+    <label class="check"><input id="by-site" type="checkbox" /> Una subcarpeta por sitio</label>
+    <p class="note">Se guardará en: <span id="destination"></span></p>
+    <label class="check"><input id="keep-history" type="checkbox" /> Guardar el historial de descargas</label>
+    <p class="note">El historial se queda en este navegador. En ventanas de incógnito no se guarda.</p>
+    <button type="submit">Guardar</button> <span id="settings-status" class="note" role="status"></span>
+  </form>
   <template id="row">
     <div class="item">
       <div class="info">

@@ -21,6 +21,8 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 - Muestra la duración y la resolución, y une las calidades de un mismo video en una fila.
 - Descarga HLS y DASH en la calidad que elijas y los une en un MP4 dentro del navegador, sin recodificar. También HLS con cifrado AES-128.
 - Graba transmisiones en vivo (HLS): pulsa **Grabar** y luego ■ para detener y guardar.
+- Recuerda lo que ya bajaste: te avisa si un video se repite y te lleva al archivo desde **Historial**.
+- Guarda todo en una carpeta dentro de Descargas (`Falcon`, o la que elijas en **Ajustes**), con una subcarpeta por sitio si quieres.
 
 Todo eso funciona sin instalar nada más. Solo YouTube, otros sitios que necesitan yt-dlp y el audio en MP3 requieren el [ayudante opcional para Windows](#ayudante-para-windows-opcional).
 
@@ -59,13 +61,13 @@ En YouTube (con el ayudante), el primer clic derecho sobre el reproductor abre e
 
 Solo hace falta para **YouTube**, para otros sitios que yt-dlp entiende desde la dirección de la página y para **sacar el audio en MP3**. También sirve de respaldo si un DASH o un directo falla en el navegador.
 
-Abre la subcarpeta `ayudante` y haz doble clic en `Instalar ayudante.bat`. Descarga [yt-dlp](https://github.com/yt-dlp/yt-dlp), ffmpeg y Deno (unos 200 MB) en `%LOCALAPPDATA%\FalconDL`, sin permisos de administrador. Para quitarlo, usa `Desinstalar ayudante.bat`.
+Abre la subcarpeta `ayudante` y haz doble clic en `Instalar ayudante.bat`. Descarga [yt-dlp](https://github.com/yt-dlp/yt-dlp), ffmpeg y Deno (unos 200 MB) en `%LOCALAPPDATA%\FalconDL`, sin permisos de administrador. Si lo instalaste antes de la versión 0.7.0, ejecuta el instalador otra vez para que use la carpeta elegida en **Ajustes**. Para quitarlo, usa `Desinstalar ayudante.bat`.
 
 yt-dlp se mantiene al día solo: la extensión le pide que busque una versión nueva una vez al día y cuando un video falla. Lo descarga de las versiones oficiales en GitHub.
 
 ## Permisos y privacidad
 
-La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos sobre lo que ves.
+La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos sobre lo que ves. El historial de descargas también se guarda solo ahí; puedes vaciarlo o desactivarlo, y no incluye las ventanas de incógnito.
 
 Una vez al día, la extensión lee el `manifest.json` de este repositorio en GitHub para saber si hay una versión nueva. Es una lectura normal de un archivo público: GitHub ve tu dirección IP, como en cualquier visita.
 
@@ -77,8 +79,9 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 |---|---|
 | `background.js` | Detecta los videos y coordina las descargas |
 | `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
+| `library.js` | Historial y carpeta de destino |
 | `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
-| `popup.html`, `popup.js`, `popup.css` | Ventana de la extensión |
+| `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | Ventana de la extensión |
 | `update.js`, `actualizar.html`, `actualizar.js` | Aviso de versión nueva y pasos para actualizar |
 | `src/offscreen.src.js` | Lee los videos y une HLS en MP4 |
 | `src/dash.js`, `src/live.js` | Descarga DASH y graba transmisiones en vivo |

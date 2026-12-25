@@ -94,7 +94,7 @@
     toast = null;
   }
 
-  // { text, state: "busy" | "ok" | "err", cancel: { key, label } | null }
+  // { text, state: "busy" | "ok" | "err", cancel: { key, label, type } | null }. The button sends "cancel" unless it has another type.
   function showToast(msg) {
     clearTimeout(hideTimer);
     toast ??= buildToast();
@@ -106,7 +106,7 @@
     toast.button.title = msg.cancel ? "" : "Cerrar";
     toast.button.onclick = (e) => {
       if (!e.isTrusted) return;
-      if (msg.cancel) chrome.runtime.sendMessage({ type: "cancel", key: msg.cancel.key }).catch(() => {});
+      if (msg.cancel) chrome.runtime.sendMessage({ type: msg.cancel.type || "cancel", key: msg.cancel.key }).catch(() => {});
       else hideToast();
     };
     if (msg.state !== "busy") hideTimer = setTimeout(hideToast, msg.state === "err" ? 10000 : 5000);

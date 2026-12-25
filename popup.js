@@ -1,24 +1,13 @@
+import { fmtDuration, fmtSize, fmtWhen } from "./format.js";
+import { setupViews } from "./views.js";
+
 const $ = (s) => document.querySelector(s);
 const listEl = $("#list");
 const statusEl = $("#status");
 let tabId = null;
 let helperOk = false;
+let helperFolders = false; // the installed helper accepts a destination folder
 const chosenQuality = new Map(); // item key -> quality index picked in this popup
-
-function fmtSize(n) {
-  if (!n) return "";
-  const u = ["B", "KB", "MB", "GB"];
-  let i = 0;
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i >= 2 ? 1 : 0)} ${u[i]}`;
-}
-
-function fmtDuration(s) {
-  if (s == null || !isFinite(s) || s <= 0) return "";
-  s = Math.round(s);
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = String(s % 60).padStart(2, "0");
-  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
-}
 
 function qualityLabel(q, all) {
   const kbps = q.bitrate ? `${Math.round(q.bitrate / 1000)} kbps` : "";
@@ -66,9 +55,33 @@ function showProgress(el, text, saved, key) {
   }
 }
 
+// "Already downloaded" note, with a way to reach the file.
+function repeatNote(repeat) {
+  const el = document.createElement("div");
+  el.className = "repeat";
+  const quality = repeat.quality ? ` en ${repeat.quality}` : "";
+  el.append(`Ya lo descargaste${quality} (${fmtWhen(repeat.time)}). `);
+  if (repeat.missing) {
+    el.append("El archivo ya no está en su carpeta.");
+    return el;
+  }
+  const a = document.createElement("button");
+  a.className = "link";
+  a.textContent = "Mostrar en la carpeta";
+  a.addEventListener("click", async () => {
+    const res = await send({ type: "openHistory", id: repeat.id });
+    if (res?.missing) status("El archivo se movió o se borró.", "err");
+  });
+  el.append(a);
+  return el;
+}
+
+const isBusy = (text) => !!text && !/^(Listo|Error|Grabación detenida)/.test(text);
+
 function renderHelper(helper) {
   const el = $("#helper");
   helperOk = !!helper?.ok;
+  helperFolders = !!helper?.folders;
   el.replaceChildren();
   if (helper == null) return;
   if (helper.ok) {
@@ -76,6 +89,14 @@ function renderHelper(helper) {
     el.textContent = `Ayudante conectado · yt-dlp ${helper.ytdlp || "?"}`;
     if (helper.updating) el.textContent += " · actualizando…";
     if (!helper.deno) el.textContent += " · falta Deno (YouTube puede fallar)";
+    if (!helper.folders) {
+      el.append(" · guarda en Descargas, sin tu carpeta. ");
+      const a = document.createElement("button");
+      a.className = "link";
+      a.textContent = "Reinstálalo";
+      a.addEventListener("click", () => chrome.tabs.create({ url: chrome.runtime.getURL("ayudante.html") }));
+      el.append(a);
+    }
   } else {
     el.className = "missing";
     el.append("Opcional: para YouTube y audio MP3 instala el ayudante. ");
@@ -145,13 +166,14 @@ function renderPage(page, pageUrl) {
   } else select.hidden = true;
   const dl = document.createElement("button");
   dl.textContent = info.isLive ? "Grabar" : "Descargar";
-  const busy = page.progress && !/^(Listo|Error|Grabación detenida)/.test(page.progress);
+  const busy = isBusy(page.progress);
+  if (page.repeat && !info.isLive) dl.textContent = "Descargar otra vez";
   dl.disabled = busy;
   select.disabled = busy;
   dl.addEventListener("click", async () => {
     const [mode, h] = (select.value || "v:0").split(":");
     const res = await send({ type: "pageDownload", mode: mode === "a" ? "audio" : "video", height: Number(h) });
-    status(res?.ok ? "Descargando con el ayudante. El archivo irá a tu carpeta de Descargas." : res?.error || "Error", res?.ok ? "ok" : "err");
+    status(res?.ok ? `Descargando con el ayudante en ${["Descargas", helperFolders && res.folder].filter(Boolean).join("/")}.` : res?.error || "Error", res?.ok ? "ok" : "err");
     refresh(true);
   });
   row.append(select, dl);
@@ -176,6 +198,7 @@ function renderPage(page, pageUrl) {
     showProgress(p, page.progress, page.saved, page.key);
     body.append(p);
   }
+  if (page.repeat && !busy && !page.saved) body.append(repeatNote(page.repeat));
 }
 
 function render(items) {
@@ -216,7 +239,12 @@ function render(items) {
       select.addEventListener("change", () => chosenQuality.set(item.key, Number(select.value)));
     }
 
-    const busy = item.progress && !/^(Listo|Error)/.test(item.progress);
+    const busy = isBusy(item.progress);
+    if (item.repeat && supported) {
+      dl.textContent = "Otra vez";
+      dl.title = "Descargar otra vez";
+      if (!busy && !item.saved) row.querySelector(".info").append(repeatNote(item.repeat));
+    }
     if (item.progress) showProgress(row.querySelector(".progress"), item.progress, item.saved, item.key);
     if (busy) {
       dl.disabled = true;
@@ -256,8 +284,9 @@ async function refresh(force) {
   const items = res?.items || [];
   const p = res?.page;
   const sig = JSON.stringify([
-    items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved]),
-    res?.helper?.ok, res?.helper?.ytdlp, res?.helper?.updating, res?.update, res?.pageUrl, p && [p.state, p.progress, p.saved, p.url],
+    items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved, i.repeat]),
+    res?.helper?.ok, res?.helper?.folders, res?.helper?.ytdlp, res?.helper?.updating, res?.update, res?.pageUrl,
+    p && [p.state, p.progress, p.saved, p.url, p.repeat],
   ]);
   if (sig === lastSig && !force) return; // avoid redrawing (and closing menus) when nothing changed
   lastSig = sig;
@@ -267,6 +296,8 @@ async function refresh(force) {
   render(items);
   $("#empty").hidden = items.length > 0 || !$("#page").hidden;
 }
+
+setupViews(send);
 
 $("#clear").addEventListener("click", async () => {
   await send({ type: "clear" });
