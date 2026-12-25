@@ -49,7 +49,7 @@ async function download(item, saveAs) {
   const quality = chosenQuality.get(item.key) ?? item.qualities?.[0]?.index ?? null;
   const res = await send({ type: "download", key: item.key, saveAs, quality });
   if (!res?.ok) return status(res?.error || "No se pudo descargar.", "err");
-  status(res.background ? "Descargando y uniendo el video. Puedes cerrar esta ventana." : "Descarga iniciada. Mírala en la barra de descargas de Chrome.", "ok");
+  status(res.background ? (item.live ? "Grabando. Pulsa ■ para detener y guardar." : "Descargando y uniendo el video. Puedes cerrar esta ventana.") : "Descarga iniciada. Mírala en la barra de descargas de Chrome.", "ok");
   refresh(true);
 }
 
@@ -77,7 +77,7 @@ function renderHelper(helper) {
     if (!helper.deno) el.textContent += " · falta Deno (YouTube puede fallar)";
   } else {
     el.className = "missing";
-    el.append("Para YouTube, DASH y transmisiones en vivo instala el ayudante. ");
+    el.append("Opcional: para YouTube y audio MP3 instala el ayudante. ");
     const a = document.createElement("button");
     a.className = "link";
     a.textContent = "Cómo instalarlo";
@@ -194,13 +194,12 @@ function render(items) {
     row.querySelector(".source").textContent = item.fileName ? `${item.fileName} · ${host}` : host;
 
     const dl = row.querySelector(".dl");
-    const needsHelper = item.kind === "dash" || item.live;
-    const supported = !needsHelper || helperOk;
+    const supported = !item.drm;
     if (item.live) dl.textContent = "Grabar";
     if (!supported) {
       dl.disabled = true;
-      dl.textContent = "Ayudante";
-      dl.title = "Este formato necesita el ayudante para Windows (ver abajo).";
+      dl.textContent = "DRM";
+      dl.title = "Este video está protegido con DRM y no se puede descargar.";
     }
 
     const select = row.querySelector(".quality");
@@ -219,9 +218,13 @@ function render(items) {
       if (item.kind !== "direct") {
         const cancel = row.querySelector(".cancel");
         cancel.hidden = false;
+        if (item.live) {
+          cancel.textContent = "■";
+          cancel.title = "Detener y guardar la grabación";
+        }
         cancel.addEventListener("click", async () => {
           await send({ type: "cancel", key: item.key });
-          status(item.live ? "Grabación detenida." : "Descarga cancelada.");
+          status(item.live ? "Guardando lo grabado…" : "Descarga cancelada.");
           refresh(true);
         });
       }

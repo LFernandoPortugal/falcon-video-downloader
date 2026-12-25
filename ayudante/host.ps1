@@ -4,7 +4,7 @@
 # Compatible with Windows PowerShell 5.1 (no PowerShell 7 syntax).
 
 $ErrorActionPreference = 'Stop'
-$HelperVersion = '0.3.0'
+$HelperVersion = '0.4.0'
 
 $Here = $PSScriptRoot
 $IsWin = [System.Environment]::OSVersion.Platform -eq 'Win32NT'

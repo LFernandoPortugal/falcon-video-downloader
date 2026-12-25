@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Falcon Video Downloader",
   "short_name": "FalconDL",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Detecta los videos de la página y los descarga con un clic.",
   "permissions": [
     "webRequest",
