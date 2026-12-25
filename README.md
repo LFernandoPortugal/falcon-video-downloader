@@ -5,6 +5,7 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 ## Qué hace
 
 - Detecta archivos de video y audio (MP4, WebM, MKV, MOV, MP3, M4A y más), HLS (`.m3u8`) y DASH (`.mpd`).
+- Descarga con **clic derecho** sobre un video, sin abrir la ventana.
 - Muestra la duración y la resolución, y une las calidades de un mismo video en una fila.
 - Descarga HLS y DASH en la calidad que elijas y los une en un MP4 dentro del navegador, sin recodificar. También HLS con cifrado AES-128.
 - Graba transmisiones en vivo (HLS): pulsa **Grabar** y luego ■ para detener y guardar.
@@ -32,11 +33,19 @@ Si tienes la 0.4.0 o una anterior, que todavía no avisan, reemplaza los archivo
 2. El icono muestra cuántos videos encontró.
 3. Abre la ventana y pulsa **Descargar**. El menú ⋯ tiene **Guardar como…** y **Copiar enlace**.
 
+### Con clic derecho
+
+Haz clic derecho sobre el video, o sobre un enlace a un video, y elige **Descargar con Falcon**. Baja en la mejor calidad y un aviso en la página muestra el avance. Si hay varios videos y no está claro cuál es, se abre la ventana para que elijas.
+
+En YouTube (con el ayudante), el primer clic derecho sobre el reproductor abre el menú de YouTube: haz clic derecho **otra vez** para ver el de Chrome. En las miniaturas basta con uno.
+
 ## Ayudante para Windows (opcional)
 
 Solo hace falta para **YouTube**, para otros sitios que yt-dlp entiende desde la dirección de la página y para **sacar el audio en MP3**. También sirve de respaldo si un DASH o un directo falla en el navegador.
 
 Abre la subcarpeta `ayudante` y haz doble clic en `Instalar ayudante.bat`. Descarga [yt-dlp](https://github.com/yt-dlp/yt-dlp), ffmpeg y Deno (unos 200 MB) en `%LOCALAPPDATA%\FalconDL`, sin permisos de administrador. Para quitarlo, usa `Desinstalar ayudante.bat`.
+
+yt-dlp se mantiene al día solo: la extensión le pide que busque una versión nueva una vez al día y cuando un video falla. Lo descarga de las versiones oficiales en GitHub.
 
 ## Permisos y privacidad
 
@@ -51,6 +60,8 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | Archivo | Función |
 |---|---|
 | `background.js` | Detecta los videos y coordina las descargas |
+| `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
+| `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
 | `popup.html`, `popup.js`, `popup.css` | Ventana de la extensión |
 | `update.js`, `actualizar.html`, `actualizar.js` | Aviso de versión nueva y pasos para actualizar |
 | `src/offscreen.src.js` | Lee los videos y une HLS en MP4 |

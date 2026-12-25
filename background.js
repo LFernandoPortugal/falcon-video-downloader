@@ -2,6 +2,7 @@
 // Detects media responses per tab, reads their duration/quality, and downloads them on request.
 
 import { UPDATE_HOST, availableUpdate, checkForUpdate, dismissUpdate } from "./update.js";
+import { isUpdatingYtdlp, updateYtdlp, ytdlpState } from "./ytdlp.js";
 
 const VIDEO_EXT = ["mp4", "m4v", "webm", "mkv", "mov", "flv", "avi", "3gp", "ogv", "wmv"];
 const AUDIO_EXT = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac", "weba"];
@@ -23,6 +24,7 @@ async function restoreState() {
     const { media = {} } = await chrome.storage.session.get("media");
     for (const [tabId, items] of Object.entries(media)) {
       tabs.set(Number(tabId), new Map(items.map((i) => [i.key, i])));
+      for (const i of items) if (!i.probed) queueProbe(Number(tabId), i); // cut short when the worker stopped
     }
   } catch (e) {
     console.warn("restore failed", e);
@@ -211,6 +213,7 @@ chrome.webRequest.onResponseStarted.addListener(
       fileName,
       headers: keep,
       pageUrl: d.initiator || "",
+      frameId: d.frameId,
       time: d.timeStamp,
     });
   },
@@ -249,6 +252,7 @@ async function offscreen(msg) {
 // a specific rule for the media's host, and, while downloading, a general one for
 // segment and key hosts. Host rules win over the general one.
 async function addHeaderRules(item, general) {
+  await rulesCleaned;
   const set = Object.entries(item.headers || {}).map(([header, value]) => ({ header, operation: "set", value }));
   if (!set.length) return [];
   const base = { action: { type: "modifyHeaders", requestHeaders: set } };
@@ -275,7 +279,7 @@ async function removeHeaderRules(ids) {
 }
 
 // Start clean: rules left by a previous run would send stale headers.
-chrome.declarativeNetRequest.getSessionRules().then((r) => removeHeaderRules(r.map((x) => x.id)));
+const rulesCleaned = chrome.declarativeNetRequest.getSessionRules().then((r) => removeHeaderRules(r.map((x) => x.id)));
 
 // ---------- Probing (duration, resolution, qualities) ----------
 
@@ -461,9 +465,50 @@ async function helperCall(msg) {
   return r;
 }
 
+// HLS, DASH and live. In the browser first; if DASH or live fails there and the helper is installed, let yt-dlp try.
+async function downloadStream(item, saveAs, quality) {
+  try {
+    await downloadInOffscreen(item, saveAs, quality);
+  } catch {
+    if (item.kind !== "dash" && !item.live) return;
+    if (!(await checkHelper()).ok) return;
+    const q = item.qualities?.find((x) => x.index === quality) || item.qualities?.[0];
+    await helperDownload(item.key, {
+      url: item.url,
+      headers: helperHeaders(item),
+      height: q?.height || 0,
+      live: !!item.live,
+      filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
+    });
+  }
+}
+
+// Daily yt-dlp update. Skipped while the helper is downloading.
+async function refreshYtdlp() {
+  if (!helperStatus?.ok || helperPorts.size) return;
+  if ((await updateYtdlp(HELPER, "daily"))?.updated) await checkHelper();
+}
+
+// After a yt-dlp error: true when there was a newer version and it is now installed.
+async function updatedAfterError() {
+  if (helperPorts.size) return false;
+  const res = await updateYtdlp(HELPER, "error");
+  if (res?.updated) await checkHelper();
+  return !!res?.updated;
+}
+
+async function readPage(url, headers) {
+  try {
+    return await helperCall({ type: "info", url, headers });
+  } catch (e) {
+    if (!(await updatedAfterError())) throw e;
+    return helperCall({ type: "info", url, headers });
+  }
+}
+
 // tabId -> { url, state: "loading" | "ready" | "error", info, error }
 const pageInfo = new Map();
-// progress key -> native port (to cancel)
+// progress key -> { port, live, end } (to cancel)
 const helperPorts = new Map();
 // progress key -> saved file path
 const savedFiles = new Map();
@@ -476,7 +521,7 @@ async function analyzePage(tabId, url) {
   const entry = { url, state: "loading" };
   pageInfo.set(tabId, entry);
   try {
-    entry.info = await helperCall({ type: "info", url });
+    entry.info = await readPage(url);
     entry.state = "ready";
   } catch (e) {
     entry.state = "error";
@@ -485,10 +530,28 @@ async function analyzePage(tabId, url) {
   return entry;
 }
 
-function helperDownload(key, req) {
+// Sites change and break yt-dlp: after an error, update it and try once more.
+async function helperDownload(key, req) {
+  if (!(await runHelperDownload(key, req)).failed) return;
+  const error = progress.get(key)?.text;
+  setProgress(key, "Buscando una versión nueva de yt-dlp…");
+  const updated = await updatedAfterError();
+  if (!progress.has(key)) return; // cancelled meanwhile
+  if (updated) await runHelperDownload(key, req);
+  else setProgress(key, error);
+}
+
+function pageRequest(url, info, { mode, height = 0, headers } = {}) {
+  const tag = mode !== "audio" && height ? ` (${height}p)` : "";
+  return { url, headers, height, mode, live: info.isLive, filename: safeName(info.title || "video") + tag };
+}
+
+// Resolves when it ends: { failed: true } only if yt-dlp gave an error.
+function runHelperDownload(key, req) {
   return new Promise((resolve) => {
     const port = chrome.runtime.connectNative(HELPER);
-    helperPorts.set(key, port);
+    let failed = false;
+    helperPorts.set(key, { port, live: !!req.live, end: () => resolve({ failed: false }) });
     savedFiles.delete(key);
     setProgress(key, req.live ? "Grabando…" : "Preparando…");
     let finished = false;
@@ -502,28 +565,29 @@ function helperDownload(key, req) {
         savedFiles.set(key, m.file);
         setProgress(key, "Listo ✓");
       } else if (m.type === "error") {
-        finished = true;
+        finished = failed = true;
         setProgress(key, `Error: ${m.error}`);
       }
     });
     port.onDisconnect.addListener(() => {
-      helperPorts.delete(key);
+      if (helperPorts.get(key)?.port === port) helperPorts.delete(key);
       if (!finished && progress.get(key)?.text && !/^(Listo|Error|Grabación detenida)/.test(progress.get(key).text)) {
         const err = chrome.runtime.lastError?.message;
         setProgress(key, err ? `Error: ${err}` : null);
       }
-      resolve();
+      resolve({ failed });
     });
     port.postMessage({ type: "download", ...req });
   });
 }
 
 function cancelHelper(key) {
-  const port = helperPorts.get(key);
-  if (!port) return false;
-  port.disconnect(); // the helper stops yt-dlp when the port closes
+  const job = helperPorts.get(key);
+  if (!job) return null;
+  job.port.disconnect(); // the helper stops yt-dlp when the port closes
   helperPorts.delete(key);
-  return true;
+  job.end(); // closing the port here doesn't fire its onDisconnect
+  return job;
 }
 
 const HEADER_NAMES = { referer: "Referer", origin: "Origin" };
@@ -556,10 +620,225 @@ chrome.storage.local.get("showUpdateResult").then(async ({ showUpdateResult }) =
   chrome.tabs.create({ url: chrome.runtime.getURL("actualizar.html?reloaded") });
 });
 
+// ---------- Right click: "Descargar con Falcon" ----------
+
+// One entry only: Chrome groups several into a submenu. "page" and "link" are needed because
+// many players cover the video with their own layers.
+chrome.runtime.onInstalled.addListener(async () => {
+  await chrome.contextMenus.removeAll();
+  chrome.contextMenus.create({
+    id: "download",
+    title: "Descargar con Falcon",
+    contexts: ["video", "audio", "link", "page", "frame"],
+    documentUrlPatterns: ["http://*/*", "https://*/*"],
+  });
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isBusy = (text) => !!text && !/^(Listo|Error|Grabación detenida)/.test(text);
+
+async function waitUntil(test, ms) {
+  for (const end = Date.now() + ms; !test() && Date.now() < end; ) await sleep(200);
+}
+
+// The notice lives in the page's top frame. Pages opened before the extension was installed have none.
+function notice(tabId, text, state = "busy", cancel = null) {
+  return chrome.tabs.sendMessage(tabId, { type: "notice", text, state, cancel }, { frameId: 0 }).catch(() => {});
+}
+
+// Shows a download's progress on the page until `work` ends and the file is saved.
+async function followOnPage(tabId, key, work, live) {
+  let ended = false;
+  work.catch(() => {}).finally(() => (ended = true));
+  let last;
+  for (;;) {
+    const finished = ended; // read first: the text must be at least as new
+    const text = progress.get(key)?.text || null;
+    if (finished && !isBusy(text)) {
+      const failed = text?.startsWith("Error");
+      return notice(tabId, text || "Descarga cancelada.", failed ? "err" : "ok");
+    }
+    if (isBusy(text) && text !== last) {
+      const stopping = text.startsWith("Deteniendo") || text.startsWith("Guardando");
+      await notice(tabId, text, "busy", stopping ? null : { key, label: live ? "Detener y guardar" : "Cancelar" });
+      last = text;
+    }
+    await sleep(500);
+  }
+}
+
+function youTubeVideo(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname === "youtu.be") return u.pathname.length > 1;
+    if (!/(^|\.)youtube(-nocookie)?\.com$/.test(u.hostname)) return false;
+    return (u.pathname === "/watch" && u.searchParams.has("v")) || /^\/(shorts|live|embed)\/[\w-]+/.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+const isYouTube = (url) => URL.canParse(url) && AUTO_ANALYZE.some((re) => re.test(new URL(url).hostname));
+
+// Of the detected media, the one a <video> is playing. Players that feed the video by pieces (blob:)
+// don't reveal its address, so compare duration and shape. Returns null when it is not clear.
+function matchElement(items, el, frameId) {
+  let list = items.filter((i) => el.audio || i.media === "video");
+  const sameFrame = list.filter((i) => i.frameId === frameId);
+  if (sameFrame.length) list = sameFrame;
+  if (el.live) list = list.filter((i) => i.live);
+  else if (el.duration) {
+    const diff = (i) => Math.abs(i.duration - el.duration);
+    const known = list.filter((i) => i.duration && diff(i) <= Math.max(1.5, el.duration * 0.005)).sort((a, b) => diff(a) - diff(b));
+    if (known.length) list = known.filter((i) => diff(i) - diff(known[0]) <= 0.3);
+    else list = list.length === 1 && !list[0].duration ? list : []; // live players may report the length so far
+  }
+  if (list.length > 1 && el.aspect) {
+    const same = list.filter((i) => i.height && Math.abs(i.width / i.height / el.aspect - 1) < 0.03);
+    if (same.length) list = same;
+  }
+  // The same video can be offered in several formats.
+  for (const kind of ["hls", "dash", "direct"]) {
+    const some = list.filter((i) => i.kind === kind);
+    if (some.length) return some.length === 1 ? some[0] : null;
+  }
+  return null;
+}
+
+// A media address that was not detected in the tab (a link to a file, or a file loaded from the cache).
+async function itemFromUrl(tab, url, info, sure) {
+  const u = new URL(url);
+  let mime = "";
+  try {
+    const res = await fetch(url, { method: "HEAD", credentials: "include", signal: AbortSignal.timeout(8000) });
+    if (res.ok) mime = res.headers.get("content-type") || "";
+  } catch {}
+  // Some wikis and file hosts have pages whose address ends in .mp4.
+  const type = classify(/^text\/html/i.test(mime) ? new URL(u.origin) : u, mime);
+  if (/^text\/html/i.test(mime) || (!type && !sure)) return null;
+  const { kind, ext, media } = type || { kind: "direct", ext: "mp4", media: "video" };
+  const from = info.frameUrl || tab.url;
+  let fileName = u.pathname.split("/").pop() || "";
+  try {
+    fileName = decodeURIComponent(fileName);
+  } catch {}
+  const item = {
+    key: mediaKey(url, kind, null), url, kind, media, ext, mime, size: null, serverName: null, fileName,
+    headers: { referer: new URL(from).origin + "/" }, pageUrl: tab.url, frameId: info.frameId, time: Date.now(),
+  };
+  if (kind === "direct") {
+    // A link points to another file: name it after the file, not after this page.
+    item.title = sure ? tab.title : "";
+    return item;
+  }
+  await addMedia(tab.id, item);
+  return tabs.get(tab.id)?.get(item.key) || item;
+}
+
+async function downloadItem(tabId, item) {
+  if (item.drm) return notice(tabId, "Este video está protegido con DRM y no se puede descargar.", "err");
+  if (isBusy(progress.get(item.key)?.text)) return notice(tabId, "Este video ya se está descargando.", "ok");
+  if (item.kind === "direct") {
+    await downloadDirect(item, false);
+    return notice(tabId, "Descarga iniciada. Mírala en las descargas de Chrome.", "ok");
+  }
+  // Best quality, which is the first one.
+  return followOnPage(tabId, item.key, downloadStream(item, false, item.qualities?.[0]?.index ?? null), item.live);
+}
+
+// Reads a page with yt-dlp and downloads its video in the best quality. False if there is none.
+async function downloadPage(tab, url, headers) {
+  const key = `page:${url}`;
+  if (isBusy(progress.get(key)?.text)) {
+    await notice(tab.id, "Este video ya se está descargando.", "ok");
+    return true;
+  }
+  await notice(tab.id, "Buscando el video…");
+  let info;
+  if (url === tab.url) {
+    const page = await analyzePage(tab.id, url); // shared with the popup
+    await waitUntil(() => page.state !== "loading", 90000);
+    info = page.info;
+  } else info = await readPage(url, headers).catch(() => null);
+  // Without formats it is a list of videos (a channel, a home page): don't download them all.
+  if (!info || !(info.heights?.length || info.hasAudio || info.isLive)) return false;
+  await followOnPage(tab.id, key, helperDownload(key, pageRequest(url, info, { headers })), info.isLive);
+  return true;
+}
+
+async function chooseInPopup(tabId, text) {
+  await notice(tabId, text, "err");
+  await chrome.action.openPopup().catch(() => {}); // not possible if the window lost the focus
+}
+
+async function onDownloadMenu(info, tab) {
+  await restored;
+  const inFrame = info.frameId > 0 && /^https?:/.test(info.frameUrl || "");
+  const docUrl = inFrame ? info.frameUrl : tab.url;
+  const link = /^https?:/.test(info.linkUrl || "") ? info.linkUrl : null;
+  let el = await chrome.tabs.sendMessage(tab.id, { type: "clickedVideo" }, { frameId: info.frameId || 0 }).catch(() => null);
+  if (info.srcUrl && info.mediaType !== "image" && !el?.atPoint) el = { atPoint: true, audio: info.mediaType === "audio", src: info.srcUrl };
+
+  // 1) YouTube: only yt-dlp can read it.
+  const youTube = [link, !link && docUrl, !link && tab.url].find((u) => u && youTubeVideo(u));
+  if (youTube || (isYouTube(docUrl) && !link)) {
+    if (!youTube) return notice(tab.id, "Haz clic derecho sobre la miniatura o el título de un video.", "err");
+    if (!(await checkHelper()).ok) return notice(tab.id, "Para YouTube hace falta el ayudante. Abre Falcon para ver cómo instalarlo.", "err");
+    if (await downloadPage(tab, youTube)) return;
+    return notice(tab.id, "yt-dlp no pudo leer este video de YouTube.", "err");
+  }
+
+  // 2) A link away from any video: what the link points to.
+  if (link && !el?.atPoint) {
+    const item = await itemFromUrl(tab, link, info, false);
+    if (item) {
+      await waitUntil(() => item.probed || item.kind === "direct", 16000);
+      return downloadItem(tab.id, item);
+    }
+    if ((await checkHelper()).ok && (await downloadPage(tab, link))) return;
+    return notice(tab.id, "No encontré un video en ese enlace.", "err");
+  }
+
+  // 3) The video under the pointer, or the main one of the page.
+  let items = visibleItems(tab.id);
+  if (el && /^https?:/.test(el.src)) {
+    const src = el.src.split("#")[0];
+    let item = items.find((i) => i.url === src);
+    if (!item && !classify(new URL(src), "")) item = matchElement(items, el, info.frameId); // the address redirects
+    item ??= await itemFromUrl(tab, src, info, true);
+    if (item) {
+      await waitUntil(() => item.probed || item.kind === "direct", 16000);
+      return downloadItem(tab.id, item);
+    }
+  }
+  if (items.some((i) => !i.probed)) {
+    await notice(tab.id, "Buscando el video…");
+    await waitUntil(() => visibleItems(tab.id).every((i) => i.probed), 16000);
+    items = visibleItems(tab.id);
+  }
+  const match = el ? matchElement(items, el, info.frameId) : items.length === 1 ? items[0] : null;
+  if (match) return downloadItem(tab.id, match);
+
+  // 4) Not clear: let the user choose, or try yt-dlp with the page.
+  if (items.length > 1) return chooseInPopup(tab.id, "Hay varios videos. Elige cuál descargar en la ventana de Falcon.");
+  if ((await checkHelper()).ok && (await downloadPage(tab, docUrl, inFrame ? { referer: tab.url } : undefined))) return;
+  if (items.length) return chooseInPopup(tab.id, "No estoy seguro de cuál es el video. Míralo en la ventana de Falcon.");
+  return notice(tab.id, "No encontré ningún video. Reprodúcelo unos segundos y prueba otra vez.", "err");
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== "download" || !(tab?.id >= 0)) return;
+  onDownloadMenu(info, tab).catch((e) => {
+    console.warn("right-click download failed", e);
+    notice(tab.id, `Error: ${e.message || e}`, "err");
+  });
+});
+
 // ---------- Popup messages ----------
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.target === "offscreen" || msg.type === "progress") return;
+  msg.tabId ??= sender.tab?.id; // from the notice on the page
   (async () => {
     await restored;
     if (msg.type === "list") {
@@ -572,13 +851,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       const pageKey = page ? `page:${page.url}` : null;
       return {
         items,
-        helper: helperStatus,
+        helper: helperStatus && { ...helperStatus, updating: isUpdatingYtdlp() },
         update: await availableUpdate(),
         pageUrl: tab?.url || "",
         page: page ? { ...page, key: pageKey, progress: progress.get(pageKey)?.text || null, saved: savedFiles.get(pageKey) || null } : null,
       };
     }
-    if (msg.type === "helperStatus") return checkHelper();
+    if (msg.type === "helperStatus") {
+      const status = await checkHelper();
+      refreshYtdlp();
+      return status;
+    }
+    if (msg.type === "ytdlpState") return ytdlpState();
+    if (msg.type === "updateYtdlp") {
+      if (helperPorts.size) return { ok: false, error: "Hay una descarga en curso. Prueba cuando termine." };
+      const res = await updateYtdlp(HELPER, "manual");
+      return { ...res, version: (await checkHelper()).ytdlp };
+    }
     if (msg.type === "checkUpdate") {
       await refreshUpdate();
       return { ok: true };
@@ -605,14 +894,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       const page = pageInfo.get(msg.tabId);
       if (page?.state !== "ready") return { ok: false, error: "Primero analiza la página." };
       const key = `page:${page.url}`;
-      const tag = msg.mode === "audio" ? "" : msg.height ? ` (${msg.height}p)` : "";
-      helperDownload(key, {
-        url: page.url,
-        height: msg.height || 0,
-        mode: msg.mode,
-        live: page.info.isLive,
-        filename: safeName(page.info.title || "video") + tag,
-      });
+      helperDownload(key, pageRequest(page.url, page.info, { mode: msg.mode, height: msg.height || 0 }));
       return { ok: true, background: true };
     }
     if (msg.type === "openFile") {
@@ -622,8 +904,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     }
     const item = tabs.get(msg.tabId)?.get(msg.key);
     if (msg.type === "cancel") {
-      if (cancelHelper(msg.key)) {
-        const live = /^page:/.test(msg.key) ? pageInfo.get(msg.tabId)?.info?.isLive : item?.live;
+      const helperJob = cancelHelper(msg.key);
+      if (helperJob) {
+        const { live } = helperJob;
         setProgress(msg.key, live ? "Grabación detenida ✓" : null);
         if (live) savedFiles.set(msg.key, true); // the recording stays in Downloads
         return { ok: true };
@@ -643,23 +926,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       try {
         if (item.kind === "dash" || item.live) {
           if (item.drm) return { ok: false, error: "Este video está protegido con DRM y no se puede descargar." };
-          // In the browser first; if that fails and the helper is installed, let yt-dlp try.
-          downloadInOffscreen(item, msg.saveAs, msg.quality).catch(async () => {
-            if (!(await checkHelper()).ok) return;
-            const q = item.qualities?.find((x) => x.index === msg.quality) || item.qualities?.[0];
-            helperDownload(item.key, {
-              url: item.url,
-              headers: helperHeaders(item),
-              height: q?.height || 0,
-              live: !!item.live,
-              filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
-            });
-          });
+          downloadStream(item, msg.saveAs, msg.quality);
           return { ok: true, background: true };
         }
         if (item.kind === "hls") {
           // Runs in the background; the popup follows the progress.
-          downloadInOffscreen(item, msg.saveAs, msg.quality).catch(() => {});
+          downloadStream(item, msg.saveAs, msg.quality);
           return { ok: true, background: true };
         }
         return { ok: true, id: await downloadDirect(item, msg.saveAs) };
@@ -672,5 +944,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   return true;
 });
 
-checkHelper();
+checkHelper().then(refreshYtdlp);
 refreshUpdate().catch((e) => console.warn("update notice failed", e));
