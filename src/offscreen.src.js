@@ -220,6 +220,7 @@ async function downloadHls({ jobId, url, quality, cookies }) {
       throw new Error(`No se puede convertir este video (${why}).`);
     }
     if (cancelled) throw new Error("Cancelado");
+    source.hurry();
     let last = 0;
     conversion.onProgress = (p) => {
       percent = Math.floor(p * 100);
