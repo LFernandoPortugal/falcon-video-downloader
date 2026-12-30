@@ -8,11 +8,13 @@ import { Input, UrlSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, C
 import { parseMpd, downloadDash } from "./dash.js";
 import { parseMaster, recordLive } from "./live.js";
 import { fetchRetry, retryingSource } from "./net.js";
+import { hlsSource } from "./gaps.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
+const diagnostics = new Map(); // jobId -> function that describes what the job requested
 
-const sourceOptions = (onRetry) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...retryingSource({ onRetry }) });
+const sourceOptions = (extra = retryingSource()) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...extra });
 
 function withTimeout(promise, ms, onTimeout) {
   let t;
@@ -48,7 +50,7 @@ function parsePlaylist(text, base) {
   return { isMaster, children, live: !isMaster && !/#EXT-X-ENDLIST/.test(text) };
 }
 
-async function probe({ url, kind }) {
+async function probe({ url, kind, cookies }) {
   const out = { duration: null, width: null, height: null, qualities: [], children: [], live: false, isMaster: false };
   if (kind === "hls") {
     const res = await fetch(url, { credentials: "include" });
@@ -82,7 +84,8 @@ async function probe({ url, kind }) {
     if (!m.video.length && m.audio.length) out.audioOnly = true;
     return out;
   }
-  const input = new Input({ source: new UrlSource(url, sourceOptions()), formats: ALL_FORMATS });
+  const hls = kind === "hls" ? hlsSource({ cookies }) : null;
+  const input = new Input({ source: new UrlSource(url, sourceOptions(hls?.options)), formats: ALL_FORMATS });
   try {
     await withTimeout(
       (async () => {
@@ -108,6 +111,7 @@ async function probe({ url, kind }) {
       () => input.dispose()
     );
   } finally {
+    hls?.stop();
     input.dispose();
   }
   return out;
@@ -133,7 +137,6 @@ function report(jobId, data) {
   chrome.runtime.sendMessage({ type: "progress", jobId, ...data }).catch(() => {});
 }
 
-// Also keeps the service worker awake while no data arrives.
 const reportRetry = (jobId) => report(jobId, { stage: "retrying" });
 
 async function fetchToFile({ jobId, url, mime }) {
@@ -168,9 +171,27 @@ async function fetchToFile({ jobId, url, mime }) {
   return finishJobFile(jobId, handle, mime);
 }
 
-async function downloadHls({ jobId, url, quality }) {
+// Asks the page's own content script for a file, through the service worker.
+async function pageFetch(jobId, url, range, signal) {
+  const timeout = new Promise((r) => setTimeout(r, 60000, null));
+  const r = await Promise.race([chrome.runtime.sendMessage({ type: "pageFetch", jobId, url, range }).catch(() => null), timeout]);
+  signal.throwIfAborted();
+  if (r?.data) return Uint8Array.fromBase64 ? Uint8Array.fromBase64(r.data) : Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
+  const name = new URL(url).pathname.split("/").pop();
+  throw Object.assign(new Error(`${r?.status ? `El servidor respondió ${r.status}` : "No se pudo pedir desde la página"} en ${name}. Prueba de nuevo en unos minutos.`), { final: true });
+}
+
+async function downloadHls({ jobId, url, quality, cookies }) {
   const { root, handle, writable } = await openJobFile(jobId);
-  const input = new Input({ source: new UrlSource(url, sourceOptions(() => reportRetry(jobId))), formats: ALL_FORMATS });
+  let percent = 0;
+  const source = hlsSource({
+    onRetry: () => report(jobId, { stage: "retrying", percent }),
+    cookies,
+    pageFetch: (u, range, signal) => pageFetch(jobId, u, range, signal),
+  });
+  diagnostics.set(jobId, source.diagnostic);
+  for (const old of diagnostics.keys()) if (diagnostics.size > 5) diagnostics.delete(old);
+  const input = new Input({ source: new UrlSource(url, sourceOptions(source.options)), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
   let cancelled = false;
@@ -178,6 +199,7 @@ async function downloadHls({ jobId, url, quality }) {
     cancel: () => {
       cancelled = true;
       conversion?.cancel().catch(() => {});
+      source.stop();
       input.dispose(); // stops the requests, also one waiting to retry
     },
   });
@@ -200,9 +222,10 @@ async function downloadHls({ jobId, url, quality }) {
     if (cancelled) throw new Error("Cancelado");
     let last = 0;
     conversion.onProgress = (p) => {
+      percent = Math.floor(p * 100);
       if (Date.now() - last > 400) {
         last = Date.now();
-        report(jobId, { percent: Math.floor(p * 100) });
+        report(jobId, { percent });
       }
     };
     await conversion.execute();
@@ -212,9 +235,10 @@ async function downloadHls({ jobId, url, quality }) {
     throw cancelled ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
+    source.stop();
     input.dispose();
   }
-  return finishJobFile(jobId, handle, "video/mp4");
+  return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing(), lowered: source.lowered() };
 }
 
 // Runs a job that writes into its OPFS file; on failure removes every file of the job.
@@ -254,6 +278,7 @@ function recordLiveJob({ jobId, url, height }) {
 }
 
 async function cleanup({ jobId }) {
+  stopBeat(jobId);
   const u = blobUrls.get(jobId);
   if (u) URL.revokeObjectURL(u);
   blobUrls.delete(jobId);
@@ -273,15 +298,60 @@ async function cancel({ jobId }) {
   for await (const name of root.keys()) if (name.startsWith("job-")) await root.removeEntry(name).catch(() => {});
 })();
 
-const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel };
+// Chrome stops an idle service worker. A message every 20 s keeps it awake while there is work;
+// if it stops anyway, the job goes on and the worker finds it again when it starts.
+const beats = new Map(); // jobId -> interval
+function startBeat(jobId) {
+  beats.set(jobId, setInterval(() => report(jobId, { beat: true }), 20000));
+}
+function stopBeat(jobId) {
+  clearInterval(beats.get(jobId));
+  beats.delete(jobId);
+}
+
+function explain(e) {
+  if (e?.name === "QuotaExceededError") return "No hay espacio suficiente en el disco para este video.";
+  return String(e?.message || e || "error desconocido"); // the service worker looks for the exact word "Cancelado"
+}
+
+const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status, diagnostic: async ({ jobId }) => ({ job: diagnostics.get(jobId)?.() ?? null }) };
+
+// Chrome may stop the service worker at any moment, so a job doesn't depend on it: the result is
+// sent as a message, which starts the worker again, and repeated until the worker takes it.
+const results = new Map(); // jobId -> result not taken yet
+async function deliver(jobId, result) {
+  results.set(jobId, result);
+  while (results.has(jobId)) {
+    const ack = await chrome.runtime.sendMessage({ type: "jobDone", jobId, result }).catch(() => null);
+    if (ack?.taken) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  results.delete(jobId);
+}
+
+async function status({ jobId }) {
+  return { alive: beats.has(jobId) || results.has(jobId) };
+}
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.target !== "offscreen") return;
   const run = handlers[msg.type];
   if (!run) return;
+  if (["fetch", "hls", "dash", "live"].includes(msg.type)) {
+    startBeat(msg.jobId);
+    run(msg).then(
+      (r) => deliver(msg.jobId, { ok: true, ...r }),
+      (e) => {
+        stopBeat(msg.jobId);
+        deliver(msg.jobId, { ok: false, error: explain(e) });
+      }
+    );
+    reply({ ok: true });
+    return;
+  }
   run(msg).then(
     (r) => reply({ ok: true, ...r }),
-    (e) => reply({ ok: false, error: String(e?.message || e) })
+    (e) => reply({ ok: false, error: explain(e) })
   );
   return true;
 });
