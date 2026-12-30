@@ -2,6 +2,11 @@
 // to one file until the user stops it or the stream ends.
 // MPEG-TS segments give a .ts file; fMP4 segments (with #EXT-X-MAP) give an .mp4 file.
 
+import { fetchBytes, fetchRetry } from "./net.js";
+
+// Few retries: waiting too long would lose the segments that follow.
+const QUICK = { retries: 2 };
+
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
     const t = setTimeout(resolve, ms);
@@ -62,7 +67,7 @@ function ivFor(seg) {
 
 export async function recordLive({ url, height, writable, signal, report }) {
   let playlistUrl = url;
-  const first = await fetch(url, { credentials: "include", signal });
+  const first = await fetchRetry(url, { credentials: "include", signal });
   if (!first.ok) throw new Error(`El servidor respondió ${first.status}`);
   const firstText = await first.text();
   if (/#EXT-X-STREAM-INF/.test(firstText)) {
@@ -75,7 +80,7 @@ export async function recordLive({ url, height, writable, signal, report }) {
   const keys = new Map(); // key uri -> CryptoKey
   const getKey = async (uri) => {
     if (!keys.has(uri)) {
-      const raw = await (await fetch(uri, { credentials: "include", signal })).arrayBuffer();
+      const raw = await fetchBytes(uri, { credentials: "include", signal }, QUICK);
       keys.set(uri, await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["decrypt"]));
     }
     return keys.get(uri);
@@ -98,7 +103,7 @@ export async function recordLive({ url, height, writable, signal, report }) {
     }
     if (pl.map && !wroteInit) {
       ext = "mp4";
-      const init = new Uint8Array(await (await fetch(pl.map, { credentials: "include", signal })).arrayBuffer());
+      const init = await fetchBytes(pl.map, { credentials: "include", signal });
       await writable.write(init);
       wroteInit = true;
     }
@@ -108,7 +113,7 @@ export async function recordLive({ url, height, writable, signal, report }) {
     for (const seg of todo) {
       if (signal.aborted) break;
       try {
-        let data = await (await fetch(seg.url, { credentials: "include", signal })).arrayBuffer();
+        let data = await fetchBytes(seg.url, { credentials: "include", signal }, QUICK);
         if (seg.key?.method === "AES-128") {
           data = await crypto.subtle.decrypt({ name: "AES-CBC", iv: ivFor(seg) }, await getKey(seg.key.uri), data);
         } else if (seg.key) {

@@ -7,11 +7,12 @@
 import { Input, UrlSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, Conversion } from "mediabunny";
 import { parseMpd, downloadDash } from "./dash.js";
 import { parseMaster, recordLive } from "./live.js";
+import { fetchRetry, retryingSource } from "./net.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
 
-const sourceOptions = { requestInit: { credentials: "include" }, parallelism: 6 };
+const sourceOptions = (onRetry) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...retryingSource({ onRetry }) });
 
 function withTimeout(promise, ms, onTimeout) {
   let t;
@@ -81,7 +82,7 @@ async function probe({ url, kind }) {
     if (!m.video.length && m.audio.length) out.audioOnly = true;
     return out;
   }
-  const input = new Input({ source: new UrlSource(url, sourceOptions), formats: ALL_FORMATS });
+  const input = new Input({ source: new UrlSource(url, sourceOptions()), formats: ALL_FORMATS });
   try {
     await withTimeout(
       (async () => {
@@ -132,12 +133,15 @@ function report(jobId, data) {
   chrome.runtime.sendMessage({ type: "progress", jobId, ...data }).catch(() => {});
 }
 
+// Also keeps the service worker awake while no data arrives.
+const reportRetry = (jobId) => report(jobId, { stage: "retrying" });
+
 async function fetchToFile({ jobId, url, mime }) {
   const { root, handle, writable } = await openJobFile(jobId);
   const abort = new AbortController();
   running.set(jobId, { cancel: () => abort.abort() });
   try {
-    const res = await fetch(url, { credentials: "include", signal: abort.signal });
+    const res = await fetchRetry(url, { credentials: "include", signal: abort.signal }, { onRetry: () => reportRetry(jobId) });
     if (!res.ok) throw new Error(`El servidor respondió ${res.status}`);
     const total = Number(res.headers.get("content-length")) || null;
     let done = 0,
@@ -166,9 +170,17 @@ async function fetchToFile({ jobId, url, mime }) {
 
 async function downloadHls({ jobId, url, quality }) {
   const { root, handle, writable } = await openJobFile(jobId);
-  const input = new Input({ source: new UrlSource(url, sourceOptions), formats: ALL_FORMATS });
+  const input = new Input({ source: new UrlSource(url, sourceOptions(() => reportRetry(jobId))), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
+  let cancelled = false;
+  running.set(jobId, {
+    cancel: () => {
+      cancelled = true;
+      conversion?.cancel().catch(() => {});
+      input.dispose(); // stops the requests, also one waiting to retry
+    },
+  });
   try {
     const videos = await input.getVideoTracks();
     const chosen = videos[quality] ?? (await input.getPrimaryVideoTrack());
@@ -185,7 +197,7 @@ async function downloadHls({ jobId, url, quality }) {
       const why = conversion.discardedTracks.map((d) => d.reason).join(", ");
       throw new Error(`No se puede convertir este video (${why}).`);
     }
-    running.set(jobId, { cancel: () => conversion.cancel() });
+    if (cancelled) throw new Error("Cancelado");
     let last = 0;
     conversion.onProgress = (p) => {
       if (Date.now() - last > 400) {
@@ -197,7 +209,7 @@ async function downloadHls({ jobId, url, quality }) {
   } catch (e) {
     await writable.abort().catch(() => {});
     await root.removeEntry(`job-${jobId}`).catch(() => {});
-    throw /cancel/i.test(String(e?.name) + String(e?.message)) ? new Error("Cancelado") : e;
+    throw cancelled ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
     input.dispose();

@@ -2,6 +2,7 @@
 // representation into private storage, then joins them into a single MP4 without re-encoding.
 
 import { Input, BlobSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, EncodedPacketSink, EncodedVideoPacketSource, EncodedAudioPacketSource } from "mediabunny";
+import { fetchBytes, fetchRetry } from "./net.js";
 
 const NS_FREE = (el, name) => [...el.children].filter((c) => c.localName === name);
 const one = (el, name) => (el ? NS_FREE(el, name)[0] || null : null);
@@ -115,21 +116,12 @@ export function parseMpd(xml, manifestUrl) {
 }
 
 // Download segments in order into one OPFS file, several at a time.
-async function downloadSegments(segments, writable, signal, onBytes) {
+async function downloadSegments(segments, writable, signal, onBytes, onRetry) {
   const PARALLEL = 6;
   const pending = new Map();
-  const get = async (seg) => {
+  const get = (seg) => {
     const headers = seg.range ? { Range: `bytes=${seg.range}` } : undefined;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const res = await fetch(seg.url, { credentials: "include", headers, signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status} en ${new URL(seg.url).pathname.split("/").pop()}`);
-        return new Uint8Array(await res.arrayBuffer());
-      } catch (e) {
-        if (signal.aborted || attempt >= 3) throw e;
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-      }
-    }
+    return fetchBytes(seg.url, { credentials: "include", headers, signal }, { onRetry });
   };
   let next = 0;
   const launch = () => {
@@ -191,7 +183,8 @@ async function mux(files, writable) {
 
 // Full DASH download. `height` picks the video quality (0 = best).
 export async function downloadDash({ url, height, root, jobName, writable, signal, report }) {
-  const res = await fetch(url, { credentials: "include", signal });
+  const onRetry = () => report({ stage: "retrying" });
+  const res = await fetchRetry(url, { credentials: "include", signal }, { onRetry });
   if (!res.ok) throw new Error(`El servidor respondió ${res.status}`);
   const m = parseMpd(await res.text(), res.url);
   if (m.drm) throw new Error("Este video está protegido con DRM y no se puede descargar.");
@@ -218,7 +211,7 @@ export async function downloadDash({ url, height, root, jobName, writable, signa
           last = Date.now();
           report({ percent: Math.floor((95 * doneSegs) / total) });
         }
-      });
+      }, onRetry);
       await w.close();
     } catch (e) {
       await w.abort().catch(() => {});
