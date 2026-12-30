@@ -1,0 +1,59 @@
+// fetch with retries for passing failures: a CDN answering 502 for one segment, or a
+// dropped connection, must not throw away a download with hundreds of good segments.
+
+const PASSING = new Set([408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const DELAYS = [1, 2, 4, 8, 15, 15]; // seconds before each retry
+const MAX_WAIT = 20; // stay under the 30 s after which Chrome stops an idle service worker
+
+function wait(seconds, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => (clearTimeout(t), reject(signal.reason));
+    const t = setTimeout(() => (signal?.removeEventListener("abort", stop), resolve()), seconds * 1000);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+const fileName = (url) => new URL(url instanceof Request ? url.url : url).pathname.split("/").pop();
+
+async function withRetries(url, init, { retries = DELAYS.length, onRetry } = {}, read) {
+  const signal = init.signal;
+  for (let attempt = 0; ; attempt++) {
+    let failure, retryAfter = 0;
+    try {
+      // Skip the cache when retrying, in case the error itself was cached.
+      const res = await fetch(url, attempt ? { ...init, cache: "no-store" } : init);
+      if (!PASSING.has(res.status)) return await read(res);
+      failure = `El servidor respondió ${res.status}`;
+      retryAfter = Number(res.headers.get("retry-after")) || 0;
+      res.body?.cancel().catch(() => {});
+    } catch (e) {
+      // fetch and body reads report a lost connection as TypeError; anything else is final.
+      if (signal?.aborted || !(e instanceof TypeError)) throw e;
+      failure = "Se perdió la conexión";
+    }
+    if (attempt >= retries) {
+      const tries = attempt ? ` después de ${attempt + 1} intentos` : "";
+      throw Object.assign(new Error(`${failure} en ${fileName(url)}${tries}. Prueba de nuevo en unos minutos.`), { final: true });
+    }
+    onRetry?.();
+    await wait(Math.min(Math.max(DELAYS[Math.min(attempt, DELAYS.length - 1)], retryAfter), MAX_WAIT), signal);
+  }
+}
+
+// Returns the response; statuses that retrying can't fix (403, 404…) are returned as they are.
+export const fetchRetry = (url, init = {}, options) => withRetries(url, init, options, (res) => res);
+
+// Returns the whole body, also retrying when the connection drops halfway.
+export const fetchBytes = (url, init = {}, options) =>
+  withRetries(url, init, options, async (res) => {
+    if (!res.ok) throw new Error(`HTTP ${res.status} en ${fileName(url)}`);
+    return new Uint8Array(await res.arrayBuffer());
+  });
+
+// Options for Mediabunny's UrlSource. By itself it retries neither error statuses nor,
+// for other origins, lost connections. `final` errors already used up their retries.
+export const retryingSource = (options) => ({
+  fetchFn: (url, init) => fetchRetry(url, init, options),
+  getRetryDelay: (failures, error) => (error?.final || failures > DELAYS.length ? null : (options?.onRetry?.(), DELAYS[failures - 1])),
+});
