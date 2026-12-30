@@ -35,18 +35,21 @@ const KEEP = 6; // downloaded segments kept in memory for further reads
 export function hlsSource(onRetry) {
   const segments = new Map(); // url -> segment, from every playlist read
   const gaps = new Map(); // url -> segment
+  const inParts = new Set(); // urls of files that hold several segments
   const cache = new Map(); // url -> promise of its bytes
   const stop = new AbortController();
   const base = retryingSource({ onRetry });
 
   async function learn(res) {
-    if (!/mpegurl/i.test(res.headers.get("content-type") || "") && !/\.m3u8?$/i.test(new URL(res.url).pathname)) return;
-    const { segments: list } = parseMedia(await res.clone().text(), res.url);
-    // A file shared by several segments is read in parts, the normal way.
-    const uses = new Map();
-    for (const s of list) uses.set(s.url, (uses.get(s.url) || 0) + 1);
+    const type = res.headers.get("content-type") || "";
+    if (/^(video|audio)\//i.test(type) && !/mpegurl/i.test(type)) return;
+    if (Number(res.headers.get("content-length")) > 20e6) return;
+    const text = await res.clone().text(); // servers label playlists in many ways, so look inside
+    if (!text.trimStart().startsWith("#EXTM3U")) return;
+    const { segments: list } = parseMedia(text, res.url);
     list.forEach((s, i) => {
-      if (uses.get(s.url) > 1 || s.byteRange) return;
+      // A file that holds several segments is read in parts, the normal way.
+      if (s.byteRange) return void inParts.add(s.url);
       // The first segment describes the tracks, so it can't be left out.
       segments.set(s.url, { ...s, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbour: list[i + 1]?.url ?? list[i - 1]?.url });
     });
@@ -57,11 +60,11 @@ export function hlsSource(onRetry) {
   let good = 1; // good answers in a row
   let lastGood = Date.now();
 
-  async function request(url, retrying) {
+  async function request(url) {
     const at = Math.max(Date.now(), nextStart);
     nextStart = at + pace * 1000;
     await wait((at - Date.now()) / 1000, stop.signal);
-    const init = { credentials: "include", signal: stop.signal, ...(retrying && { cache: "no-store" }) };
+    const init = { credentials: "include", signal: stop.signal };
     try {
       const bytes = await fetchBytes(url, init, { retries: 0 });
       lastGood = Date.now();
@@ -82,14 +85,14 @@ export function hlsSource(onRetry) {
     let othersWork = 0;
     for (let failures = 0; ; ) {
       try {
-        return await request(url, failures > 0);
+        return await request(url);
       } catch (e) {
         const gone = e.status === 404 || e.status === 410;
         if (!gone && !e.final) throw e;
         failures++;
         // Is it only this segment, or the whole server? The next one tells them apart.
         if (!gone && failures >= 3 && seg.neighbour) {
-          const ok = await request(seg.neighbour, true).then((b) => keep(seg.neighbour, Promise.resolve(b)), () => false);
+          const ok = await request(seg.neighbour).then((b) => keep(seg.neighbour, Promise.resolve(b)), () => false);
           stop.signal.throwIfAborted();
           if (ok) othersWork++;
         }
@@ -99,7 +102,7 @@ export function hlsSource(onRetry) {
           return filler(seg);
         }
         if (Date.now() - Math.max(lastGood, started) > PATIENCE * 1000) throw e;
-        onRetry();
+        onRetry?.();
         const pause = COOLDOWN[Math.min(failures, COOLDOWN.length) - 1];
         nextStart = Math.max(nextStart, Date.now() + pause * 1000); // every request waits, not only this one
       }
@@ -123,9 +126,15 @@ export function hlsSource(onRetry) {
   }
 
   const fetchFn = async (url, init) => {
-    const href = String(url);
+    const href = new URL(String(url)).href; // the same spelling as in `segments`
+    const range = new Headers(init.headers).get("range") || "bytes=0-";
     if (!segments.has(href)) {
-      const res = await fetchRetry(url, init, { onRetry });
+      // Players ask for whole files, and some servers fail when a range is asked for.
+      if (range === "bytes=0-" && !inParts.has(href)) {
+        init = { ...init, headers: new Headers(init.headers) };
+        init.headers.delete("range");
+      }
+      const res = await fetchRetry(href, init, { onRetry });
       if (res.ok) await learn(res);
       return res;
     }
@@ -135,7 +144,7 @@ export function hlsSource(onRetry) {
     } catch (e) {
       throw Object.assign(e, { final: true }); // it was already retried here
     }
-    const [, from, to] = /^bytes=(\d+)-(\d*)/.exec(new Headers(init.headers).get("range") || "bytes=0-");
+    const [, from, to] = /^bytes=(\d+)-(\d*)/.exec(range);
     const start = Number(from);
     if (start >= bytes.length) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${bytes.length}` } });
     const end = Math.min(to ? Number(to) : Infinity, bytes.length - 1);

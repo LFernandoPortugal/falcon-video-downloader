@@ -79,6 +79,22 @@ function totalSize(responseHeaders) {
   return len ? Number(len) : null;
 }
 
+// Headers that belong to one request or that the browser must write itself.
+const PER_REQUEST = /^(referer|origin|range|if-.*|host|connection|content-.*|accept-encoding|user-agent|cache-control|pragma|priority|te|upgrade.*|proxy-.*|access-control-.*|purpose|sec-purpose)$/;
+
+// Some servers answer differently when a request doesn't look like the player's, so ours repeat its headers.
+// `own` (session cookies, site-specific headers) goes only to the host that received them.
+function pageHeaders(sent) {
+  if (!sent?.length) return {};
+  const shared = {}, own = {};
+  for (const { name, value } of sent) {
+    const n = name.toLowerCase();
+    if (!value || PER_REQUEST.test(n)) continue;
+    (/^(sec-|accept)/.test(n) ? shared : own)[n] = value;
+  }
+  return { shared, own };
+}
+
 // Decide what a response is: { kind: "direct" | "hls" | "dash", ext, media: "video" | "audio" }
 function classify(url, mime) {
   const ext = extOf(url.pathname);
@@ -155,7 +171,7 @@ async function addMedia(tabId, item) {
   if (prev) {
     // Keep the largest size we have seen and the freshest URL and headers.
     prev.size = Math.max(prev.size || 0, item.size || 0) || null;
-    prev.headers = item.headers || prev.headers;
+    Object.assign(prev, { headers: item.headers, shared: item.shared, own: item.own });
     prev.url = item.url;
   } else {
     try {
@@ -228,6 +244,7 @@ chrome.webRequest.onResponseStarted.addListener(
       serverName: fromHeader ? decodeURIComponent(fromHeader[1]) : null,
       fileName,
       headers: keep,
+      ...pageHeaders(sent?.headers),
       pageUrl: d.initiator || "",
       frameId: d.frameId,
       time: d.timeStamp,
@@ -269,12 +286,20 @@ async function offscreen(msg) {
 // segment and key hosts. Host rules win over the general one.
 async function addHeaderRules(item, general) {
   await rulesCleaned;
-  const set = Object.entries(item.headers || {}).map(([header, value]) => ({ header, operation: "set", value }));
-  if (!set.length) return [];
-  const base = { action: { type: "modifyHeaders", requestHeaders: set } };
+  const ops = (headers) => Object.entries(headers || {}).map(([header, value]) => ({ header, operation: "set", value }));
+  const shared = ops({ ...item.headers, ...item.shared });
+  const own = [...shared, ...ops(item.own)];
+  // Headers the browser adds to the extension's requests but the page never sent.
+  if (item.shared) {
+    const drop = (list, header) => list.some((h) => h.header === header) || list.push({ header, operation: "remove" });
+    for (const list of [shared, own]) for (const h of ["origin", "sec-fetch-storage-access"]) drop(list, h);
+    drop(own, "cookie");
+  }
+  if (!own.length) return [];
+  const action = (requestHeaders) => ({ action: { type: "modifyHeaders", requestHeaders } });
   const cond = { tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ["xmlhttprequest", "media", "other"] };
-  const rules = [{ ...base, id: newRuleId(), priority: 2, condition: { ...cond, requestDomains: [new URL(item.url).hostname] } }];
-  if (general) rules.push({ ...base, id: newRuleId(), priority: 1, condition: { ...cond, excludedRequestDomains: [UPDATE_HOST] } });
+  const rules = [{ ...action(own), id: newRuleId(), priority: 2, condition: { ...cond, requestDomains: [new URL(item.url).hostname] } }];
+  if (general && shared.length) rules.push({ ...action(shared), id: newRuleId(), priority: 1, condition: { ...cond, excludedRequestDomains: [UPDATE_HOST] } });
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ addRules: rules });
     return rules.map((r) => r.id);

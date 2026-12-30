@@ -83,7 +83,8 @@ async function probe({ url, kind }) {
     if (!m.video.length && m.audio.length) out.audioOnly = true;
     return out;
   }
-  const input = new Input({ source: new UrlSource(url, sourceOptions()), formats: ALL_FORMATS });
+  const hls = kind === "hls" ? hlsSource() : null;
+  const input = new Input({ source: new UrlSource(url, sourceOptions(hls?.options)), formats: ALL_FORMATS });
   try {
     await withTimeout(
       (async () => {
@@ -109,6 +110,7 @@ async function probe({ url, kind }) {
       () => input.dispose()
     );
   } finally {
+    hls?.stop();
     input.dispose();
   }
   return out;
@@ -292,7 +294,9 @@ function stopBeat(jobId) {
 
 function explain(e) {
   if (e?.name === "QuotaExceededError") return "No hay espacio suficiente en el disco para este video.";
-  return String(e?.message || e || "error desconocido");
+  const text = String(e?.message || e || "error desconocido");
+  if (text === "Cancelado") return text; // the service worker looks for this exact word
+  return `${text} (versión ${chrome.runtime.getManifest().version})`;
 }
 
 const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel };

@@ -57,8 +57,7 @@ async function withRetries(url, init, { retries = DELAYS.length, onRetry } = {},
   for (let attempt = 0; ; attempt++) {
     let failure, retryAfter = 0;
     try {
-      // Skip the cache when retrying, in case the error itself was cached.
-      const res = await fetchAlive(url, attempt ? { ...init, cache: "no-store" } : init);
+      const res = await fetchAlive(url, init);
       if (!PASSING.has(res.status)) return await read(res);
       failure = `El servidor respondió ${res.status}`;
       retryAfter = Number(res.headers.get("retry-after")) || 0;
