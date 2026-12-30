@@ -34,13 +34,15 @@ export function parseMaster(text, base) {
   return variants;
 }
 
-function parseMedia(text, base) {
+export function parseMedia(text, base) {
   const lines = text.split(/\r?\n/).map((l) => l.trim());
-  let seq = 0, target = 4, key = null, map = null;
+  let seq = 0, target = 4, key = null, map = null, start = 0, duration = 0, byteRange = false;
   const segments = [];
   for (const l of lines) {
     if (l.startsWith("#EXT-X-MEDIA-SEQUENCE:")) seq = Number(l.split(":")[1]);
     else if (l.startsWith("#EXT-X-TARGETDURATION:")) target = Number(l.split(":")[1]) || 4;
+    else if (l.startsWith("#EXTINF:")) duration = parseFloat(l.slice(8)) || 0;
+    else if (l.startsWith("#EXT-X-BYTERANGE:")) byteRange = true;
     else if (l.startsWith("#EXT-X-KEY:")) {
       const a = attrs(l.slice(11));
       key = a.METHOD === "NONE" ? null : { method: a.METHOD, uri: a.URI && new URL(a.URI, base).href, iv: a.IV };
@@ -48,13 +50,15 @@ function parseMedia(text, base) {
       const a = attrs(l.slice(11));
       map = new URL(a.URI, base).href;
     } else if (l && !l.startsWith("#")) {
-      segments.push({ seq: seq + segments.length, url: new URL(l, base).href, key });
+      segments.push({ seq: seq + segments.length, url: new URL(l, base).href, key, start, duration, byteRange });
+      start += duration;
+      byteRange = false;
     }
   }
   return { segments, target, map, ended: /#EXT-X-ENDLIST/.test(text) };
 }
 
-function ivFor(seg) {
+export function ivFor(seg) {
   const iv = new Uint8Array(16);
   if (seg.key.iv) {
     const hex = seg.key.iv.replace(/^0x/i, "").padStart(32, "0");

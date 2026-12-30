@@ -391,6 +391,13 @@ function setProgress(key, text, jobId) {
   else progress.delete(key);
 }
 
+// Says which parts the server never delivered, if any.
+function doneText(missing) {
+  if (!missing?.length) return "Listo ✓";
+  const clock = (s) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":").replace(/^00:/, "");
+  return `Listo, pero falta ${missing.map((m) => `${clock(m.start)}–${clock(Math.ceil(m.end))}`).join(", ")}: el servidor no entregó esa parte.`;
+}
+
 // 1) Direct files: let Chrome download the URL itself (fast, resumable, in Chrome's download bar).
 async function downloadDirect(item, saveAs) {
   const id = await startDownload({ url: item.url, filename: buildFilename(item), saveAs: !!saveAs, conflictAction: "uniquify" }, item, item.height);
@@ -424,7 +431,7 @@ async function downloadInOffscreen(item, saveAs, quality) {
   let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
   if (res.ext) filename = filename.replace(/\.[^.]+$/, `.${res.ext}`);
   const id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" }, item, res.height || q?.height || item.height);
-  jobs.set(id, { item, saveAs, mode: "blob", jobId });
+  jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing });
   return id;
 }
 
@@ -455,7 +462,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   if (!job || (state !== "complete" && state !== "interrupted")) return;
   jobs.delete(delta.id);
   if (job.mode === "blob") {
-    setProgress(job.item.key, state === "complete" ? "Listo ✓" : null);
+    setProgress(job.item.key, state === "complete" ? doneText(job.missing) : null);
     offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
     return;
   }

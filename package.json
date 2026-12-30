@@ -1,6 +1,6 @@
 {
   "name": "falcon-video-downloader",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "Extensión de Chrome que detecta los videos de la página y los descarga con un clic.",
   "license": "MIT",

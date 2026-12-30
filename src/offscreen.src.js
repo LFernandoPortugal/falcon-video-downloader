@@ -8,11 +8,12 @@ import { Input, UrlSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, C
 import { parseMpd, downloadDash } from "./dash.js";
 import { parseMaster, recordLive } from "./live.js";
 import { fetchRetry, retryingSource } from "./net.js";
+import { hlsSource } from "./gaps.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
 
-const sourceOptions = (onRetry) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...retryingSource({ onRetry }) });
+const sourceOptions = (extra = retryingSource()) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...extra });
 
 function withTimeout(promise, ms, onTimeout) {
   let t;
@@ -170,7 +171,8 @@ async function fetchToFile({ jobId, url, mime }) {
 
 async function downloadHls({ jobId, url, quality }) {
   const { root, handle, writable } = await openJobFile(jobId);
-  const input = new Input({ source: new UrlSource(url, sourceOptions(() => reportRetry(jobId))), formats: ALL_FORMATS });
+  const source = hlsSource(() => reportRetry(jobId));
+  const input = new Input({ source: new UrlSource(url, sourceOptions(source.options)), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
   let cancelled = false;
@@ -214,7 +216,7 @@ async function downloadHls({ jobId, url, quality }) {
     running.delete(jobId);
     input.dispose();
   }
-  return finishJobFile(jobId, handle, "video/mp4");
+  return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing() };
 }
 
 // Runs a job that writes into its OPFS file; on failure removes every file of the job.

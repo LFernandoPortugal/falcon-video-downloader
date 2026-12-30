@@ -16,13 +16,19 @@ function wait(seconds, signal) {
 
 const fileName = (url) => new URL(url instanceof Request ? url.url : url).pathname.split("/").pop();
 
-async function withRetries(url, init, { retries = DELAYS.length, onRetry } = {}, read) {
+async function withRetries(url, init, { retries = DELAYS.length, onRetry, alternateRange } = {}, read) {
   const signal = init.signal;
   for (let attempt = 0; ; attempt++) {
     let failure, retryAfter = 0;
     try {
       // Skip the cache when retrying, in case the error itself was cached.
-      const res = await fetch(url, attempt ? { ...init, cache: "no-store" } : init);
+      const again = { ...init, cache: "no-store" };
+      if (alternateRange && attempt % 2) {
+        // Some servers fail only when asked for a range: ask for the whole file every other time.
+        again.headers = new Headers(init.headers);
+        again.headers.delete("range");
+      }
+      const res = await fetch(url, attempt ? again : init);
       if (!PASSING.has(res.status)) return await read(res);
       failure = `El servidor respondió ${res.status}`;
       retryAfter = Number(res.headers.get("retry-after")) || 0;
