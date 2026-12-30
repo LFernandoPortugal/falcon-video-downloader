@@ -5,7 +5,8 @@
 import { parseMedia, ivFor } from "./live.js";
 import { fetchRetry, fetchBytes, retryingSource, wait } from "./net.js";
 
-const MAX_GAPS = 5; // more than this is a server that is down, not a broken segment
+// More missing segments than this is a server that is down, not a few broken files.
+const maxGaps = (total) => Math.max(5, Math.floor(total * 0.02));
 
 function box(type, ...parts) {
   const size = 8 + parts.reduce((n, p) => n + p.length, 0);
@@ -32,7 +33,14 @@ const SLOWEST = 4; // seconds between requests, about what a player does
 const KEEP = 6; // downloaded segments kept in memory for further reads
 
 // Segments are requested like a player does: whole, without Range, and slower when the server starts failing.
-export function hlsSource(onRetry) {
+// When a segment fails, it is asked for again another way:
+// - with and without cookies, which also makes Chrome open a different connection, in case that one goes to a bad server;
+// - from the page itself (`pageFetch`), exactly like its player, sharing its connection and cache.
+// The way that works is used from then on.
+export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
+  const modes = cookies ? ["include", "omit"] : ["omit", "include"];
+  const routes = [...modes, ...(pageFetch ? ["page"] : [])];
+  let route = 0;
   const segments = new Map(); // url -> segment, from every playlist read
   const gaps = new Map(); // url -> segment
   const inParts = new Set(); // urls of files that hold several segments
@@ -64,9 +72,9 @@ export function hlsSource(onRetry) {
     const at = Math.max(Date.now(), nextStart);
     nextStart = at + pace * 1000;
     await wait((at - Date.now()) / 1000, stop.signal);
-    const init = { credentials: "include", signal: stop.signal };
+    const way = routes[route];
     try {
-      const bytes = await fetchBytes(url, init, { retries: 0 });
+      const bytes = way === "page" ? await pageFetch(url, stop.signal) : await fetchBytes(url, { credentials: way, signal: stop.signal }, { retries: 0 });
       lastGood = Date.now();
       if (++good % 10 === 0) pace = pace > 0.5 ? pace / 2 : 0;
       return bytes;
@@ -88,22 +96,29 @@ export function hlsSource(onRetry) {
         return await request(url);
       } catch (e) {
         const gone = e.status === 404 || e.status === 410;
-        if (!gone && !e.final) throw e;
+        const refused = e.status === 401 || e.status === 403;
+        if (!gone && !e.final && !(refused && failures < routes.length)) throw e;
         failures++;
+        if (!gone) route = (route + 1) % routes.length;
+        if (!gone && failures < routes.length) {
+          onRetry?.();
+          nextStart = Math.max(nextStart, Date.now() + 1000);
+          continue;
+        }
         // Is it only this segment, or the whole server? The next one tells them apart.
-        if (!gone && failures >= 3 && seg.neighbour) {
+        if (!gone && seg.neighbour) {
           const ok = await request(seg.neighbour).then((b) => keep(seg.neighbour, Promise.resolve(b)), () => false);
           stop.signal.throwIfAborted();
           if (ok) othersWork++;
         }
         if (gone || othersWork >= 3) {
-          if (!seg.replaceable || gaps.size >= MAX_GAPS) throw gaps.size ? new Error(`${e.message} Ya faltaban ${gaps.size} fragmentos.`) : e;
+          if (!seg.replaceable || gaps.size >= maxGaps(segments.size)) throw gaps.size ? new Error(`${e.message} Ya faltaban ${gaps.size} fragmentos.`) : e;
           gaps.set(url, seg);
           return filler(seg);
         }
         if (Date.now() - Math.max(lastGood, started) > PATIENCE * 1000) throw e;
         onRetry?.();
-        const pause = COOLDOWN[Math.min(failures, COOLDOWN.length) - 1];
+        const pause = COOLDOWN[Math.min(failures - routes.length, COOLDOWN.length - 1)];
         nextStart = Math.max(nextStart, Date.now() + pause * 1000); // every request waits, not only this one
       }
     }
@@ -112,7 +127,7 @@ export function hlsSource(onRetry) {
   function keep(url, promise) {
     cache.delete(url);
     cache.set(url, promise);
-    promise.catch(() => cache.delete(url));
+    promise.catch(() => {}); // a failure stays too: it was final, and asking again would repeat every wait
     for (const old of cache.keys()) if (cache.size > KEEP) cache.delete(old);
     return promise;
   }
@@ -120,7 +135,7 @@ export function hlsSource(onRetry) {
   async function filler(seg) {
     const data = emptyMp4();
     if (!seg.key) return data;
-    const raw = await fetchBytes(seg.key.uri, { credentials: "include", signal: stop.signal });
+    const raw = await fetchBytes(seg.key.uri, { credentials: modes[0], signal: stop.signal });
     const key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["encrypt"]);
     return new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv: ivFor(seg) }, key, data));
   }
@@ -129,9 +144,10 @@ export function hlsSource(onRetry) {
     const href = new URL(String(url)).href; // the same spelling as in `segments`
     const range = new Headers(init.headers).get("range") || "bytes=0-";
     if (!segments.has(href)) {
+      init = { ...init, credentials: modes[0] };
       // Players ask for whole files, and some servers fail when a range is asked for.
       if (range === "bytes=0-" && !inParts.has(href)) {
-        init = { ...init, headers: new Headers(init.headers) };
+        init.headers = new Headers(init.headers);
         init.headers.delete("range");
       }
       const res = await fetchRetry(href, init, { onRetry });

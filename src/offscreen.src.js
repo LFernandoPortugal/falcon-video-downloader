@@ -49,7 +49,7 @@ function parsePlaylist(text, base) {
   return { isMaster, children, live: !isMaster && !/#EXT-X-ENDLIST/.test(text) };
 }
 
-async function probe({ url, kind }) {
+async function probe({ url, kind, cookies }) {
   const out = { duration: null, width: null, height: null, qualities: [], children: [], live: false, isMaster: false };
   if (kind === "hls") {
     const res = await fetch(url, { credentials: "include" });
@@ -83,7 +83,7 @@ async function probe({ url, kind }) {
     if (!m.video.length && m.audio.length) out.audioOnly = true;
     return out;
   }
-  const hls = kind === "hls" ? hlsSource() : null;
+  const hls = kind === "hls" ? hlsSource({ cookies }) : null;
   const input = new Input({ source: new UrlSource(url, sourceOptions(hls?.options)), formats: ALL_FORMATS });
   try {
     await withTimeout(
@@ -170,10 +170,24 @@ async function fetchToFile({ jobId, url, mime }) {
   return finishJobFile(jobId, handle, mime);
 }
 
-async function downloadHls({ jobId, url, quality }) {
+// Asks the page's own content script for a file, through the service worker.
+async function pageFetch(jobId, url, signal) {
+  const timeout = new Promise((r) => setTimeout(r, 60000, null));
+  const r = await Promise.race([chrome.runtime.sendMessage({ type: "pageFetch", jobId, url }).catch(() => null), timeout]);
+  signal.throwIfAborted();
+  if (r?.data) return Uint8Array.fromBase64 ? Uint8Array.fromBase64(r.data) : Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
+  const name = new URL(url).pathname.split("/").pop();
+  throw Object.assign(new Error(`${r?.status ? `El servidor respondió ${r.status}` : "No se pudo pedir desde la página"} en ${name}. Prueba de nuevo en unos minutos.`), { final: true });
+}
+
+async function downloadHls({ jobId, url, quality, cookies }) {
   const { root, handle, writable } = await openJobFile(jobId);
   let percent = 0;
-  const source = hlsSource(() => report(jobId, { stage: "retrying", percent }));
+  const source = hlsSource({
+    onRetry: () => report(jobId, { stage: "retrying", percent }),
+    cookies,
+    pageFetch: (u, signal) => pageFetch(jobId, u, signal),
+  });
   const input = new Input({ source: new UrlSource(url, sourceOptions(source.options)), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
@@ -281,8 +295,8 @@ async function cancel({ jobId }) {
   for await (const name of root.keys()) if (name.startsWith("job-")) await root.removeEntry(name).catch(() => {});
 })();
 
-// Chrome stops an idle service worker, and with it the download's row in the popup.
-// A message every 20 s keeps it awake from the start until the file is saved.
+// Chrome stops an idle service worker. A message every 20 s keeps it awake while there is work;
+// if it stops anyway, the job goes on and the worker finds it again when it starts.
 const beats = new Map(); // jobId -> interval
 function startBeat(jobId) {
   beats.set(jobId, setInterval(() => report(jobId, { beat: true }), 20000));
@@ -294,25 +308,47 @@ function stopBeat(jobId) {
 
 function explain(e) {
   if (e?.name === "QuotaExceededError") return "No hay espacio suficiente en el disco para este video.";
-  const text = String(e?.message || e || "error desconocido");
-  if (text === "Cancelado") return text; // the service worker looks for this exact word
-  return `${text} (versión ${chrome.runtime.getManifest().version})`;
+  return String(e?.message || e || "error desconocido"); // the service worker looks for the exact word "Cancelado"
 }
 
-const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel };
+const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status };
+
+// Chrome may stop the service worker at any moment, so a job doesn't depend on it: the result is
+// sent as a message, which starts the worker again, and repeated until the worker takes it.
+const results = new Map(); // jobId -> result not taken yet
+async function deliver(jobId, result) {
+  results.set(jobId, result);
+  while (results.has(jobId)) {
+    const ack = await chrome.runtime.sendMessage({ type: "jobDone", jobId, result }).catch(() => null);
+    if (ack?.taken) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  results.delete(jobId);
+}
+
+async function status({ jobId }) {
+  return { alive: beats.has(jobId) || results.has(jobId) };
+}
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.target !== "offscreen") return;
   const run = handlers[msg.type];
   if (!run) return;
-  const isJob = ["fetch", "hls", "dash", "live"].includes(msg.type);
-  if (isJob) startBeat(msg.jobId);
+  if (["fetch", "hls", "dash", "live"].includes(msg.type)) {
+    startBeat(msg.jobId);
+    run(msg).then(
+      (r) => deliver(msg.jobId, { ok: true, ...r }),
+      (e) => {
+        stopBeat(msg.jobId);
+        deliver(msg.jobId, { ok: false, error: explain(e) });
+      }
+    );
+    reply({ ok: true });
+    return;
+  }
   run(msg).then(
     (r) => reply({ ok: true, ...r }),
-    (e) => {
-      if (isJob) stopBeat(msg.jobId);
-      reply({ ok: false, error: explain(e) });
-    }
+    (e) => reply({ ok: false, error: explain(e) })
   );
   return true;
 });

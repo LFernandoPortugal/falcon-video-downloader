@@ -22,21 +22,45 @@ const requestHeaders = new Map();
 // item key -> { text, jobId }
 const progress = new Map();
 
-let savedStates = "{}";
+// Downloads in progress, also kept in session storage because Chrome can stop this worker at any moment.
+// offscreen jobId -> { item, saveAs, q, ruleIds }
+const running = new Map();
+// downloadId -> { item, saveAs, mode: "direct" | "blob", jobId }
+const jobs = new Map();
+// item key -> { tabId, live }: downloads whose progress is shown on the page
+const follows = new Map();
+
+function saveWork() {
+  const work = { running: [...running], jobs: [...jobs], follows: [...follows] };
+  return chrome.storage.session.set({ work }).catch((e) => console.warn("could not keep the downloads", e));
+}
+
+const VERSION = `(versión ${chrome.runtime.getManifest().version})`; // in error messages, to know which one is running
+let savedFinals = "{}";
 const isBusy = (text) => !!text && !/^(Listo|Error|Grabación detenida)/.test(text);
 
 const restored = restoreState();
 
 async function restoreState() {
   try {
-    const { media = {}, jobStates = {} } = await chrome.storage.session.get(["media", "jobStates"]);
-    // Keep the last message of each download, and say so when one was cut short because Chrome stopped the worker.
-    savedStates = JSON.stringify(jobStates);
-    for (const [key, { text, jobId }] of Object.entries(jobStates)) {
-      if (progress.has(key)) continue;
-      setProgress(key, text || "Error: Chrome detuvo la extensión a mitad de la descarga. Prueba de nuevo.");
-      if (!text) chrome.runtime.sendMessage({ target: "offscreen", type: "cancel", jobId }).catch(() => {});
+    const { media = {}, finals = {}, work = {} } = await chrome.storage.session.get(["media", "finals", "work"]);
+    savedFinals = JSON.stringify(finals);
+    for (const [key, text] of Object.entries(finals)) if (!progress.has(key)) setProgress(key, text);
+    for (const [id, job] of work.jobs || []) jobs.set(id, job);
+    for (const [key, f] of work.follows || []) follows.set(key, f);
+    const hasOffscreen = (await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length > 0;
+    for (const [jobId, job] of work.running || []) {
+      const r = hasOffscreen && (await chrome.runtime.sendMessage({ target: "offscreen", type: "status", jobId }).catch(() => null));
+      if (r?.alive) {
+        running.set(jobId, job);
+        if (!progress.has(job.item.key)) setProgress(job.item.key, "Descargando…", jobId);
+      } else {
+        setProgress(job.item.key, `Error: Chrome cerró la extensión a mitad de la descarga. Prueba de nuevo. ${VERSION}`);
+      }
     }
+    for (const job of jobs.values()) if (job.mode === "blob" && !progress.has(job.item.key)) setProgress(job.item.key, "Guardando…", job.jobId);
+    for (const [key, f] of follows) followOnPage(f.tabId, key, jobEnd(key), f.live);
+    saveWork();
     for (const [tabId, items] of Object.entries(media)) {
       tabs.set(Number(tabId), new Map(items.map((i) => [i.key, i])));
       for (const i of items) if (!i.probed) queueProbe(Number(tabId), i); // cut short when the worker stopped
@@ -165,13 +189,14 @@ function clearTab(tabId, before = Infinity) {
 
 async function addMedia(tabId, item) {
   await restored;
+  item.tabId = tabId;
   let list = tabs.get(tabId);
   if (!list) tabs.set(tabId, (list = new Map()));
   const prev = list.get(item.key);
   if (prev) {
     // Keep the largest size we have seen and the freshest URL and headers.
     prev.size = Math.max(prev.size || 0, item.size || 0) || null;
-    Object.assign(prev, { headers: item.headers, shared: item.shared, own: item.own });
+    Object.assign(prev, { headers: item.headers, shared: item.shared, own: item.own, frameId: item.frameId });
     prev.url = item.url;
   } else {
     try {
@@ -319,8 +344,12 @@ async function removeHeaderRules(ids) {
   if (ids?.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids }).catch(() => {});
 }
 
-// Start clean: rules left by a previous run would send stale headers.
-const rulesCleaned = chrome.declarativeNetRequest.getSessionRules().then((r) => removeHeaderRules(r.map((x) => x.id)));
+// Start clean: rules left by a previous run would send stale headers. Downloads still running keep theirs.
+const rulesCleaned = restored.then(async () => {
+  const used = new Set([...running.values()].flatMap((j) => j.ruleIds));
+  const rules = await chrome.declarativeNetRequest.getSessionRules();
+  await removeHeaderRules(rules.map((x) => x.id).filter((id) => !used.has(id)));
+});
 
 // ---------- Probing (duration, resolution, qualities) ----------
 
@@ -341,7 +370,7 @@ async function pumpProbes() {
     (async () => {
       const ruleIds = await addHeaderRules(item, false);
       try {
-        const res = await offscreen({ type: "probe", url: item.url, kind: item.kind });
+        const res = await offscreen({ type: "probe", url: item.url, kind: item.kind, cookies: !!item.own?.cookie });
         if (res?.ok) {
           const { ok, ...info } = res;
           Object.assign(item, info);
@@ -417,25 +446,15 @@ function historyEntry(item, height) {
   };
 }
 
-// downloadId -> { item, saveAs, mode: "direct" | "blob", jobId }
-const jobs = new Map();
-// offscreen jobId -> item key
-const jobKeys = new Map();
-
 function setProgress(key, text, jobId) {
   if (text) progress.set(key, { text, jobId: jobId ?? progress.get(key)?.jobId ?? null });
   else progress.delete(key);
-  // Kept for when Chrome stops the worker: the final message, or just the job while it runs in the
-  // offscreen document (the only ones with a jobId). Once "Guardando…", Chrome finishes on its own.
-  const states = {};
-  for (const [k, p] of progress) {
-    if (!isBusy(p.text)) states[k] = { text: p.text };
-    else if (p.jobId && p.text !== "Guardando…") states[k] = { jobId: p.jobId };
-  }
-  const next = JSON.stringify(states);
-  if (next === savedStates) return;
-  savedStates = next;
-  chrome.storage.session.set({ jobStates: states }).catch(() => {});
+  // The final messages outlive this worker.
+  const finals = Object.fromEntries([...progress].filter(([, p]) => !isBusy(p.text)).map(([k, p]) => [k, p.text]));
+  const next = JSON.stringify(finals);
+  if (next === savedFinals) return;
+  savedFinals = next;
+  chrome.storage.session.set({ finals }).catch(() => {});
 }
 
 // Says which parts the server never delivered, if any.
@@ -455,32 +474,62 @@ function saveError(code) {
 async function downloadDirect(item, saveAs) {
   const id = await startDownload({ url: item.url, filename: buildFilename(item), saveAs: !!saveAs, conflictAction: "uniquify" }, item, item.height);
   jobs.set(id, { item, saveAs, mode: "direct" });
+  saveWork();
   return id;
 }
 
 // 2) Through the offscreen document: direct files the server refused, and HLS streams.
+// Resolves when the file starts being saved. If this worker stops before that, finishJob goes on without the waiter.
+const waiters = new Map(); // jobId -> { resolve, reject }
+
 async function downloadInOffscreen(item, saveAs, quality) {
   const jobId = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   const q = item.qualities?.find((x) => x.index === quality) || item.qualities?.[0] || null;
   setProgress(item.key, "Preparando…", jobId);
-  jobKeys.set(jobId, item.key);
   const ruleIds = await addHeaderRules(item, true);
-  let res;
+  running.set(jobId, { item, saveAs, q, ruleIds });
+  await saveWork();
+  const end = new Promise((resolve, reject) => waiters.set(jobId, { resolve, reject }));
   try {
-    if (item.live) res = await offscreen({ type: "live", jobId, url: item.url, height: q?.height || 0 });
-    else if (item.kind === "dash") res = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0 });
-    else if (item.kind === "hls") res = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null });
-    else res = await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
+    let r;
+    if (item.live) r = await offscreen({ type: "live", jobId, url: item.url, height: q?.height || 0 });
+    else if (item.kind === "dash") r = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0 });
+    else if (item.kind === "hls") r = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null, cookies: !!item.own?.cookie });
+    else r = await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
+    if (!r?.ok) throw new Error(r?.error || "no se pudo empezar");
   } catch (e) {
-    res = { ok: false, error: String(e.message || e) };
-  } finally {
-    await removeHeaderRules(ruleIds);
-    jobKeys.delete(jobId);
+    finishJob(jobId, { ok: false, error: String(e.message || e) });
   }
+  return end;
+}
+
+async function finishJob(jobId, res) {
+  const job = running.get(jobId);
+  if (!job || job.finishing) return; // the same result can arrive twice
+  job.finishing = true;
+  const waiter = waiters.get(jobId);
+  waiters.delete(jobId);
+  let id = null, error = null;
+  try {
+    await removeHeaderRules(job.ruleIds);
+    id = await saveJob(jobId, job, res);
+  } catch (e) {
+    error = e;
+  }
+  running.delete(jobId);
+  await saveWork();
+  if (waiter) return error ? waiter.reject(error) : waiter.resolve(id);
+  if (error) helperFallback(job.item, job.q);
+}
+
+async function saveJob(jobId, { item, saveAs, q }, res) {
   if (!res?.ok) {
-    setProgress(item.key, res?.error === "Cancelado" ? null : `Error: ${res?.error || "no se pudo descargar"}`);
-    if (res?.error !== "Cancelado") throw new Error(res?.error || "No se pudo descargar.");
-    return null;
+    if (res?.error === "Cancelado") {
+      if (progress.get(item.key)?.jobId === jobId) setProgress(item.key, null); // not a newer download of the same video
+      return null;
+    }
+    setProgress(item.key, `Error: ${res?.error || "no se pudo descargar"} ${VERSION}`);
+    throw new Error(res?.error || "No se pudo descargar.");
   }
   setProgress(item.key, "Guardando…", jobId);
   let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
@@ -496,13 +545,24 @@ async function downloadInOffscreen(item, saveAs, quality) {
     throw e;
   }
   jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing });
+  await saveWork();
   return id;
 }
 
+chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+  if (msg.type !== "jobDone") return;
+  restored.then(() => finishJob(msg.jobId, msg.result)).finally(() => reply({ taken: true }));
+  return true;
+});
+
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type !== "progress") return;
-  const key = jobKeys.get(msg.jobId);
-  if (!key || msg.beat) return;
+  if (msg.type === "progress" && !msg.beat) restored.then(() => showJobProgress(msg)); // returns nothing: a promise would count as an answer
+});
+
+function showJobProgress(msg) {
+  const job = running.get(msg.jobId);
+  if (!job || job.finishing) return;
+  const key = job.item.key;
   const mb = (n) => (n / 1048576).toFixed(1);
   let text;
   if (msg.recorded != null) {
@@ -514,17 +574,32 @@ chrome.runtime.onMessage.addListener((msg) => {
   else if (msg.total) text = `Descargando ${Math.floor((100 * msg.done) / msg.total)}%`;
   else text = `Descargando ${mb(msg.done)} MB`;
   setProgress(key, text, msg.jobId);
+}
+
+// A segment the server refuses to the extension is asked for by the page that plays it.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg.type !== "pageFetch" || sender.tab) return; // only our own offscreen document
+  (async () => {
+    await restored;
+    const { tabId, frameId } = running.get(msg.jobId)?.item || {};
+    if (tabId == null) return null;
+    return chrome.tabs.sendMessage(tabId, { type: "fetchFile", url: msg.url }, { frameId: frameId || 0 });
+  })().then(reply, () => reply(null));
+  return true;
 });
 
 // Errors where retrying with the page's headers can help.
 const RETRY_ERRORS = /^(SERVER_FORBIDDEN|SERVER_UNAUTHORIZED|SERVER_BAD_CONTENT|SERVER_FAILED|SERVER_CERT_PROBLEM|NETWORK_FAILED|FILE_FAILED)$/;
 
 chrome.downloads.onChanged.addListener(async (delta) => {
-  const job = jobs.get(delta.id);
   const state = delta.state?.current;
+  if (state !== "complete" && state !== "interrupted") return;
+  await restored;
+  const job = jobs.get(delta.id);
   if (state === "complete") library.finishDownload(delta.id);
-  if (!job || (state !== "complete" && state !== "interrupted")) return;
+  if (!job) return;
   jobs.delete(delta.id);
+  saveWork();
   if (job.mode === "blob") {
     setProgress(job.item.key, state === "complete" ? doneText(job.missing) : saveError(delta.error?.current));
     offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
@@ -565,9 +640,13 @@ async function downloadStream(item, saveAs, quality) {
   try {
     await downloadInOffscreen(item, saveAs, quality);
   } catch {
-    if (item.kind !== "dash" && !item.live) return;
+    await helperFallback(item, item.qualities?.find((x) => x.index === quality) || item.qualities?.[0]);
+  }
+}
+
+async function helperFallback(item, q) {
+  if (item.kind === "dash" || item.live) {
     if (!(await checkHelper()).ok) return;
-    const q = item.qualities?.find((x) => x.index === quality) || item.qualities?.[0];
     await helperDownload(item.key, {
       url: item.url,
       headers: helperHeaders(item),
@@ -785,7 +864,16 @@ function notice(tabId, text, state = "busy", cancel = null) {
 }
 
 // Shows a download's progress on the page until `work` ends and the file is saved.
-async function followOnPage(tabId, key, work, live) {
+// Resolves when a download that was running before this worker started has ended.
+async function jobEnd(key) {
+  while (isBusy(progress.get(key)?.text)) await sleep(500);
+}
+
+async function followOnPage(tabId, key, work, live, keep) {
+  if (keep) {
+    follows.set(key, { tabId, live });
+    saveWork();
+  }
   let ended = false;
   work.catch(() => {}).finally(() => (ended = true));
   let last;
@@ -793,6 +881,7 @@ async function followOnPage(tabId, key, work, live) {
     const finished = ended; // read first: the text must be at least as new
     const text = progress.get(key)?.text || null;
     if (finished && !isBusy(text)) {
+      if (follows.delete(key)) saveWork();
       const failed = text?.startsWith("Error");
       return notice(tabId, text || "Descarga cancelada.", failed ? "err" : "ok");
     }
@@ -894,7 +983,7 @@ async function downloadItem(tabId, item, again = false) {
     return notice(tabId, "Descarga iniciada. Mírala en las descargas de Chrome.", "ok");
   }
   // Best quality, which is the first one.
-  return followOnPage(tabId, item.key, downloadStream(item, false, item.qualities?.[0]?.index ?? null), item.live);
+  return followOnPage(tabId, item.key, downloadStream(item, false, item.qualities?.[0]?.index ?? null), item.live, true);
 }
 
 // Reads a page with yt-dlp and downloads its video in the best quality. False if there is none.
@@ -990,7 +1079,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 // ---------- Popup messages ----------
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (msg.target === "offscreen" || msg.type === "progress") return;
+  if (msg.target === "offscreen" || ["progress", "jobDone", "pageFetch"].includes(msg.type)) return;
   msg.tabId ??= sender.tab?.id; // from the notice on the page
   (async () => {
     await restored;
