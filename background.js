@@ -498,11 +498,13 @@ function setProgress(key, text, jobId) {
   chrome.storage.session.set({ finals }).catch(() => {});
 }
 
-// Says which parts the server never delivered, if any.
-function doneText(missing) {
-  if (!missing?.length) return "Listo ✓";
+// Says which parts the server never delivered, or came in another quality, if any.
+function doneText({ missing, lowered }) {
   const clock = (s) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":").replace(/^00:/, "");
-  return `Listo, pero falta ${missing.map((m) => `${clock(m.start)}–${clock(Math.ceil(m.end))}`).join(", ")}: el servidor no entregó esa parte.`;
+  const parts = (list) => list.map((m) => `${clock(m.start)}–${clock(Math.ceil(m.end))}${m.height ? ` (${m.height}p)` : ""}`).join(", ");
+  const other = lowered?.length ? `en otra calidad ${parts(lowered)}` : "";
+  if (missing?.length) return `Listo, pero falta ${parts(missing)}: el servidor no entregó esa parte.${other && ` Va ${other}.`}`;
+  return other ? `Listo ✓ Completo, con un tramo ${other}: el servidor lo tiene dañado en la elegida.` : "Listo ✓";
 }
 
 function saveError(code) {
@@ -585,7 +587,7 @@ async function saveJob(jobId, { item, saveAs, q }, res) {
     if (cancelled) return null;
     throw e;
   }
-  jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing });
+  jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing, lowered: res.lowered });
   await saveWork();
   return id;
 }
@@ -642,7 +644,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   jobs.delete(delta.id);
   saveWork();
   if (job.mode === "blob") {
-    setProgress(job.item.key, state === "complete" ? doneText(job.missing) : saveError(delta.error?.current));
+    setProgress(job.item.key, state === "complete" ? doneText(job) : saveError(delta.error?.current));
     offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
     return;
   }

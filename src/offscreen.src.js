@@ -238,7 +238,7 @@ async function downloadHls({ jobId, url, quality, cookies }) {
     source.stop();
     input.dispose();
   }
-  return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing() };
+  return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing(), lowered: source.lowered() };
 }
 
 // Runs a job that writes into its OPFS file; on failure removes every file of the job.

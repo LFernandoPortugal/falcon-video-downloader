@@ -1,7 +1,8 @@
 // Downloads the segments of an HLS stream, patiently, and lets it finish when the server never
-// delivers one: that segment is replaced by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
+// delivers one: that segment is taken from another quality, as players do. If none has it, it is replaced
+// by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
 
-import { parseMedia, ivFor } from "./live.js";
+import { parseMaster, parseMedia, ivFor } from "./live.js";
 import { fetchRetry, fetchBytes, retryingSource, wait } from "./net.js";
 
 // More missing segments than this is a server that is down, not a few broken files.
@@ -50,6 +51,9 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   const segments = new Map(); // id -> segment, from every playlist read
   const parts = new Map(); // url of a file that holds several segments -> its segments
   const gaps = new Map(); // id -> segment
+  const lowered = new Map(); // id -> { start, duration, height }, segments taken from another quality
+  const variants = new Map(); // url of the playlist of a quality -> every quality of that video
+  const siblings = new Map(); // url of a playlist -> promise of its segments
   const cache = new Map(); // id -> promise of its bytes
   const playlists = []; // for the diagnostic
   const log = [];
@@ -63,6 +67,12 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     const text = await res.clone().text(); // servers label playlists in many ways, so look inside
     if (!text.trimStart().startsWith("#EXTM3U")) return;
     playlists.push({ url: res.url, type, lines: text.split(/\r?\n/).slice(0, 25) });
+    // A list of qualities holds playlists, not segments: they must go through here too.
+    const all = parseMaster(text, res.url);
+    if (all.length) {
+      for (const v of all) variants.set(v.url, all);
+      return;
+    }
     const { segments: list, map, mapRange } = parseMedia(text, res.url);
     const add = (seg) => {
       const id = idOf(seg.url, seg.byteRange);
@@ -74,9 +84,9 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     };
     if (map) add({ url: map, byteRange: mapRange, key: null, replaceable: false });
     list.forEach((s, i) => {
-      const next = list[i + 1] ?? list[i - 1];
+      const near = [1, 3, 8, -1, -3].map((d) => list[i + d]).filter(Boolean);
       // The first segment describes the tracks, so it can't be left out.
-      add({ ...s, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbour: next && idOf(next.url, next.byteRange) });
+      add({ ...s, playlist: res.url, plain: !s.key && !s.byteRange && !map, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbours: near.map((s) => idOf(s.url, s.byteRange)) });
     });
   }
 
@@ -117,10 +127,36 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     }
   }
 
+  // The same seconds of the video in the closest quality that has them, better ones last. Null when there is none.
+  // Only for whole, unencrypted MPEG-TS segments, which carry their own description of the video.
+  async function fromOtherQuality(seg) {
+    const all = variants.get(seg.playlist);
+    if (!all || !seg.plain) return null;
+    const own = all.find((v) => v.url === seg.playlist);
+    const lower = all.filter((v) => (v.height || 0) < (own.height || 0));
+    const higher = all.filter((v) => (v.height || 0) > (own.height || 0)).reverse();
+    for (const v of [...lower, ...higher]) {
+      const get = (url) => fetchBytes(url, { credentials: modes[0], signal: stop.signal }, { retries: 1 });
+      try {
+        if (!siblings.has(v.url)) siblings.set(v.url, get(v.url).then((b) => parseMedia(new TextDecoder().decode(b), v.url)));
+        const { segments: list, map } = await siblings.get(v.url);
+        const twin = list.find((s) => Math.abs(s.start - seg.start) < 0.1 && Math.abs(s.duration - seg.duration) < 0.1);
+        if (!twin || map || twin.key || twin.byteRange) continue;
+        const bytes = await get(twin.url);
+        log.push({ at: new Date().toISOString().slice(11, 19), file: twin.url.split("/").slice(-2).join("/"), way: "other quality", bytes: bytes.length });
+        return { bytes, height: v.height };
+      } catch {
+        stop.signal.throwIfAborted();
+      }
+    }
+    return null;
+  }
+
   async function download(id) {
     const seg = segments.get(id);
     const started = Date.now();
     let othersWork = 0;
+    let other = 0; // which neighbour to ask: the closest one may be broken too
     for (let failures = 0; ; ) {
       try {
         return await request(id);
@@ -135,11 +171,22 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
           nextStart = Math.max(nextStart, Date.now() + 1000);
           continue;
         }
-        // Is it only this segment, or the whole server? The next one tells them apart.
-        if (!gone && seg.neighbour) {
-          const ok = await request(seg.neighbour).then((b) => keep(seg.neighbour, Promise.resolve(b)), () => false);
+        // Is it only this segment, or the whole server? Another one tells them apart.
+        const near = seg.neighbours?.[other % seg.neighbours.length];
+        if (!gone && near) {
+          const ok = await request(near).then((b) => keep(near, Promise.resolve(b)), () => false);
           stop.signal.throwIfAborted();
           if (ok) othersWork++;
+          else other++;
+        }
+        // Another quality costs little, so it is tried before being fully sure.
+        if (gone || othersWork >= 2) {
+          pace = 0; // only this segment is broken, so the rest doesn't need to go slowly
+          const twin = await fromOtherQuality(seg);
+          if (twin) {
+            lowered.set(id, { start: seg.start, duration: seg.duration, height: twin.height });
+            return twin.bytes;
+          }
         }
         if (gone || othersWork >= 3) {
           if (!seg.replaceable || gaps.size >= maxGaps(segments.size)) throw gaps.size ? new Error(`${e.message} Ya faltaban ${gaps.size} fragmentos.`) : e;
@@ -211,16 +258,19 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   return {
     options: { ...base, fetchFn },
     stop: () => stop.abort(),
-    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), log }),
-    // Missing parts in seconds, joined when they touch: [{ start, end }]
-    missing() {
-      const out = [];
-      for (const { start, duration } of [...gaps.values()].sort((a, b) => a.start - b.start)) {
-        const prev = out.at(-1);
-        if (prev && start <= prev.end + 0.1) prev.end = Math.max(prev.end, start + duration);
-        else out.push({ start, end: start + duration });
-      }
-      return out;
-    },
+    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), lowered: lowered.size, log }),
+    // Parts of the video in seconds, joined when they touch: [{ start, end }]
+    missing: () => join(gaps.values()),
+    lowered: () => join(lowered.values()), // also with `height`
   };
+}
+
+function join(list) {
+  const out = [];
+  for (const { start, duration, height } of [...list].sort((a, b) => a.start - b.start)) {
+    const prev = out.at(-1);
+    if (prev && start <= prev.end + 0.1 && prev.height === height) prev.end = Math.max(prev.end, start + duration);
+    else out.push({ start, end: start + duration, height });
+  }
+  return out;
 }
