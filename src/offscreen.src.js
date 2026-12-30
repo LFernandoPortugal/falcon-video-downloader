@@ -134,7 +134,6 @@ function report(jobId, data) {
   chrome.runtime.sendMessage({ type: "progress", jobId, ...data }).catch(() => {});
 }
 
-// Also keeps the service worker awake while no data arrives.
 const reportRetry = (jobId) => report(jobId, { stage: "retrying" });
 
 async function fetchToFile({ jobId, url, mime }) {
@@ -256,6 +255,7 @@ function recordLiveJob({ jobId, url, height }) {
 }
 
 async function cleanup({ jobId }) {
+  stopBeat(jobId);
   const u = blobUrls.get(jobId);
   if (u) URL.revokeObjectURL(u);
   blobUrls.delete(jobId);
@@ -275,15 +275,36 @@ async function cancel({ jobId }) {
   for await (const name of root.keys()) if (name.startsWith("job-")) await root.removeEntry(name).catch(() => {});
 })();
 
+// Chrome stops an idle service worker, and with it the download's row in the popup.
+// A message every 20 s keeps it awake from the start until the file is saved.
+const beats = new Map(); // jobId -> interval
+function startBeat(jobId) {
+  beats.set(jobId, setInterval(() => report(jobId, { beat: true }), 20000));
+}
+function stopBeat(jobId) {
+  clearInterval(beats.get(jobId));
+  beats.delete(jobId);
+}
+
+function explain(e) {
+  if (e?.name === "QuotaExceededError") return "No hay espacio suficiente en el disco para este video.";
+  return String(e?.message || e || "error desconocido");
+}
+
 const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel };
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.target !== "offscreen") return;
   const run = handlers[msg.type];
   if (!run) return;
+  const isJob = ["fetch", "hls", "dash", "live"].includes(msg.type);
+  if (isJob) startBeat(msg.jobId);
   run(msg).then(
     (r) => reply({ ok: true, ...r }),
-    (e) => reply({ ok: false, error: String(e?.message || e) })
+    (e) => {
+      if (isJob) stopBeat(msg.jobId);
+      reply({ ok: false, error: explain(e) });
+    }
   );
   return true;
 });

@@ -19,11 +19,24 @@ const tabs = new Map();
 // requestId -> { time, headers }
 const requestHeaders = new Map();
 
+// item key -> { text, jobId }
+const progress = new Map();
+
+let savedStates = "{}";
+const isBusy = (text) => !!text && !/^(Listo|Error|Grabación detenida)/.test(text);
+
 const restored = restoreState();
 
 async function restoreState() {
   try {
-    const { media = {} } = await chrome.storage.session.get("media");
+    const { media = {}, jobStates = {} } = await chrome.storage.session.get(["media", "jobStates"]);
+    // Keep the last message of each download, and say so when one was cut short because Chrome stopped the worker.
+    savedStates = JSON.stringify(jobStates);
+    for (const [key, { text, jobId }] of Object.entries(jobStates)) {
+      if (progress.has(key)) continue;
+      setProgress(key, text || "Error: Chrome detuvo la extensión a mitad de la descarga. Prueba de nuevo.");
+      if (!text) chrome.runtime.sendMessage({ target: "offscreen", type: "cancel", jobId }).catch(() => {});
+    }
     for (const [tabId, items] of Object.entries(media)) {
       tabs.set(Number(tabId), new Map(items.map((i) => [i.key, i])));
       for (const i of items) if (!i.probed) queueProbe(Number(tabId), i); // cut short when the worker stopped
@@ -381,14 +394,23 @@ function historyEntry(item, height) {
 
 // downloadId -> { item, saveAs, mode: "direct" | "blob", jobId }
 const jobs = new Map();
-// item key -> { text, jobId }
-const progress = new Map();
 // offscreen jobId -> item key
 const jobKeys = new Map();
 
 function setProgress(key, text, jobId) {
   if (text) progress.set(key, { text, jobId: jobId ?? progress.get(key)?.jobId ?? null });
   else progress.delete(key);
+  // Kept for when Chrome stops the worker: the final message, or just the job while it runs in the
+  // offscreen document (the only ones with a jobId). Once "Guardando…", Chrome finishes on its own.
+  const states = {};
+  for (const [k, p] of progress) {
+    if (!isBusy(p.text)) states[k] = { text: p.text };
+    else if (p.jobId && p.text !== "Guardando…") states[k] = { jobId: p.jobId };
+  }
+  const next = JSON.stringify(states);
+  if (next === savedStates) return;
+  savedStates = next;
+  chrome.storage.session.set({ jobStates: states }).catch(() => {});
 }
 
 // Says which parts the server never delivered, if any.
@@ -396,6 +418,12 @@ function doneText(missing) {
   if (!missing?.length) return "Listo ✓";
   const clock = (s) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":").replace(/^00:/, "");
   return `Listo, pero falta ${missing.map((m) => `${clock(m.start)}–${clock(Math.ceil(m.end))}`).join(", ")}: el servidor no entregó esa parte.`;
+}
+
+function saveError(code) {
+  if (code === "USER_CANCELED") return null;
+  if (code === "FILE_NO_SPACE") return "Error: no hay espacio suficiente en el disco.";
+  return `Error: Chrome no pudo guardar el archivo (${code || "motivo desconocido"}).`;
 }
 
 // 1) Direct files: let Chrome download the URL itself (fast, resumable, in Chrome's download bar).
@@ -418,6 +446,8 @@ async function downloadInOffscreen(item, saveAs, quality) {
     else if (item.kind === "dash") res = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0 });
     else if (item.kind === "hls") res = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null });
     else res = await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
+  } catch (e) {
+    res = { ok: false, error: String(e.message || e) };
   } finally {
     await removeHeaderRules(ruleIds);
     jobKeys.delete(jobId);
@@ -430,7 +460,16 @@ async function downloadInOffscreen(item, saveAs, quality) {
   setProgress(item.key, "Guardando…", jobId);
   let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
   if (res.ext) filename = filename.replace(/\.[^.]+$/, `.${res.ext}`);
-  const id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" }, item, res.height || q?.height || item.height);
+  let id;
+  try {
+    id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" }, item, res.height || q?.height || item.height);
+  } catch (e) {
+    offscreen({ type: "cleanup", jobId }).catch(() => {});
+    const cancelled = /cancel/i.test(String(e.message)); // closed the "save as" window
+    setProgress(item.key, cancelled ? null : `Error: no se pudo guardar el archivo (${e.message || e}).`);
+    if (cancelled) return null;
+    throw e;
+  }
   jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing });
   return id;
 }
@@ -438,7 +477,7 @@ async function downloadInOffscreen(item, saveAs, quality) {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type !== "progress") return;
   const key = jobKeys.get(msg.jobId);
-  if (!key) return;
+  if (!key || msg.beat) return;
   const mb = (n) => (n / 1048576).toFixed(1);
   let text;
   if (msg.recorded != null) {
@@ -462,7 +501,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   if (!job || (state !== "complete" && state !== "interrupted")) return;
   jobs.delete(delta.id);
   if (job.mode === "blob") {
-    setProgress(job.item.key, state === "complete" ? doneText(job.missing) : null);
+    setProgress(job.item.key, state === "complete" ? doneText(job.missing) : saveError(delta.error?.current));
     offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
     return;
   }
@@ -710,7 +749,6 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isBusy = (text) => !!text && !/^(Listo|Error|Grabación detenida)/.test(text);
 
 async function waitUntil(test, ms) {
   for (const end = Date.now() + ms; !test() && Date.now() < end; ) await sleep(200);
