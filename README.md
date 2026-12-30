@@ -23,6 +23,7 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 - Graba transmisiones en vivo (HLS): pulsa **Grabar** y luego ■ para detener y guardar.
 - Recuerda lo que ya bajaste: te avisa si un video se repite y te lleva al archivo desde **Historial**.
 - Guarda todo en una carpeta dentro de Descargas (`Falcon`, o la que elijas en **Ajustes**), con una subcarpeta por sitio si quieres.
+- Suena cuando termina una descarga, aunque estés en otra pestaña o ventana. Puedes quitarlo en **Ajustes**.
 
 Todo eso funciona sin instalar nada más. Solo YouTube, otros sitios que necesitan yt-dlp y el audio en MP3 requieren el [ayudante opcional para Windows](#ayudante-para-windows-opcional).
 
@@ -80,6 +81,7 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | `background.js` | Detecta los videos y coordina las descargas |
 | `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
 | `library.js` | Historial y carpeta de destino |
+| `sound.js` | Sonidos al terminar una descarga |
 | `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
 | `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | Ventana de la extensión |
 | `update.js`, `actualizar.html`, `actualizar.js` | Aviso de versión nueva y pasos para actualizar |

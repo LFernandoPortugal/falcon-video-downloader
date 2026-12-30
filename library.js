@@ -3,7 +3,7 @@
 
 const MAX_ENTRIES = 1000;
 const PENDING_MAX_MS = 7 * 24 * 60 * 60 * 1000;
-export const DEFAULT_SETTINGS = { folder: "Falcon", bySite: false, keepHistory: true };
+export const DEFAULT_SETTINGS = { folder: "Falcon", bySite: false, keepHistory: true, sound: true };
 
 // Changes run one after another, so two downloads that finish together don't overwrite each other.
 let queue = Promise.resolve();
