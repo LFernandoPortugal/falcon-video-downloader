@@ -507,6 +507,13 @@ function doneText({ missing, lowered }) {
   return other ? `Listo ✓ Completo, con un tramo ${other}: el servidor lo tiene dañado en la elegida.` : "Listo ✓";
 }
 
+// A sound when a download ends, because the user is often in another tab waiting to start the next one.
+// Cancelled downloads leave no final message, so they are silent.
+async function announce(text) {
+  if (!/^(Listo|Error)/.test(text || "") || !(await library.getSettings()).sound) return;
+  await offscreen({ type: "sound", name: text.startsWith("Error") ? "error" : "done" }).catch((e) => console.warn("sound failed", e));
+}
+
 function saveError(code) {
   if (code === "USER_CANCELED") return null;
   if (code === "FILE_NO_SPACE") return "Error: no hay espacio suficiente en el disco.";
@@ -644,15 +651,19 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   jobs.delete(delta.id);
   saveWork();
   if (job.mode === "blob") {
-    setProgress(job.item.key, state === "complete" ? doneText(job) : saveError(delta.error?.current));
+    const text = state === "complete" ? doneText(job) : saveError(delta.error?.current);
+    setProgress(job.item.key, text);
+    announce(text);
     offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
     return;
   }
   const error = delta.error?.current || "";
   if (state === "interrupted" && RETRY_ERRORS.test(error)) {
     chrome.downloads.erase({ id: delta.id }).catch(() => {});
-    downloadInOffscreen(job.item, job.saveAs).catch(() => {});
+    downloadInOffscreen(job.item, job.saveAs).catch(() => helperFallback(job.item));
+    return;
   }
+  announce(state === "complete" ? doneText(job) : saveError(error));
 });
 
 // ---------- Helper app (yt-dlp + ffmpeg on the computer) ----------
@@ -687,9 +698,9 @@ async function downloadStream(item, saveAs, quality) {
   }
 }
 
+// The browser could not download it: the last try, or the end.
 async function helperFallback(item, q) {
-  if (item.kind === "dash" || item.live) {
-    if (!(await checkHelper()).ok) return;
+  if ((item.kind === "dash" || item.live) && (await checkHelper()).ok) {
     await helperDownload(item.key, {
       url: item.url,
       headers: helperHeaders(item),
@@ -697,7 +708,7 @@ async function helperFallback(item, q) {
       live: !!item.live,
       filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
     }, historyEntry(item, q?.height));
-  }
+  } else announce(progress.get(item.key)?.text);
 }
 
 // Daily yt-dlp update. Skipped while the helper is downloading.
@@ -752,7 +763,11 @@ async function analyzePage(tabId, url, incognito) {
 async function helperDownload(key, req, entry) {
   setProgress(key, "Preparando…");
   entry.folder = req.folder = await library.targetFolder(entry.pageUrl);
-  if (!(await runHelperDownload(key, req, entry)).failed) return;
+  if ((await runHelperDownload(key, req, entry)).failed) await retryHelperDownload(key, req, entry);
+  announce(progress.get(key)?.text);
+}
+
+async function retryHelperDownload(key, req, entry) {
   const error = progress.get(key)?.text;
   setProgress(key, "Buscando una versión nueva de yt-dlp…");
   const updated = await updatedAfterError();

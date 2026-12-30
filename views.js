@@ -2,6 +2,7 @@
 
 import { cleanFolder } from "./library.js";
 import { fmtSize, fmtWhen } from "./format.js";
+import { playSound } from "./sound.js";
 
 const $ = (s) => document.querySelector(s);
 const PAGE_SIZE = 100;
@@ -142,14 +143,16 @@ export function setupViews(send) {
     $("#folder").value = s.folder;
     $("#by-site").checked = s.bySite;
     $("#keep-history").checked = s.keepHistory;
+    $("#sound").checked = s.sound;
     showDestination();
   }
   const loadSettings = async () => fill(await send({ type: "settings" }));
 
+  $("#try-sound").addEventListener("click", () => playSound("done"));
   $("#view-settings").addEventListener("input", showDestination);
   $("#view-settings").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const settings = { folder: $("#folder").value, bySite: $("#by-site").checked, keepHistory: $("#keep-history").checked };
+    const settings = { folder: $("#folder").value, bySite: $("#by-site").checked, keepHistory: $("#keep-history").checked, sound: $("#sound").checked };
     fill(await send({ type: "saveSettings", settings }));
     $("#settings-status").textContent = "Guardado ✓";
   });
