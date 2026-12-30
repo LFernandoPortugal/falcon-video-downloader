@@ -88,7 +88,7 @@ It is JavaScript with no framework. Only `offscreen.js` is compiled; the steps a
 | `src/offscreen.src.js` | Reads the videos and joins HLS into MP4 |
 | `src/dash.js`, `src/live.js` | Downloads DASH and records live streams |
 | `src/net.js` | Retries when the server fails briefly |
-| `src/gaps.js` | Finishes an HLS download when a segment is missing |
+| `src/gaps.js` | Downloads HLS segments, pausing when the server fails, and finishes even if one is missing |
 | `ayudante/` | Optional Windows helper |
 
 Bug reports and ideas are welcome in [Issues](https://github.com/LFernandoPortugal/falcon-video-downloader/issues), in Spanish or English.

@@ -1,8 +1,9 @@
-// Lets an HLS download finish when the server never delivers a segment: that segment is
+// Downloads the segments of an HLS stream, patiently, and lets it finish when the server never
+// delivers one: that segment is
 // replaced by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
 
 import { parseMedia, ivFor } from "./live.js";
-import { fetchRetry, fetchBytes, retryingSource } from "./net.js";
+import { fetchRetry, fetchBytes, retryingSource, wait } from "./net.js";
 
 const MAX_GAPS = 5; // more than this is a server that is down, not a broken segment
 
@@ -24,56 +25,126 @@ function emptyMp4() {
   return box("", box("ftyp", new TextEncoder().encode("isom\0\0\0\0isom")), box("moov", box("mvhd", mvhd))).slice(8);
 }
 
+// Seconds to wait after each failure in a row. Asking again quickly only makes a busy server refuse more.
+const COOLDOWN = [2, 5, 10, 20, 30, 60];
+const PATIENCE = 10 * 60; // seconds without a single good segment before giving up
+const SLOWEST = 4; // seconds between requests, about what a player does
+const KEEP = 6; // downloaded segments kept in memory for further reads
+
+// Segments are requested like a player does: whole, without Range, and slower when the server starts failing.
 export function hlsSource(onRetry) {
   const segments = new Map(); // url -> segment, from every playlist read
   const gaps = new Map(); // url -> segment
+  const cache = new Map(); // url -> promise of its bytes
+  const stop = new AbortController();
   const base = retryingSource({ onRetry });
 
   async function learn(res) {
     if (!/mpegurl/i.test(res.headers.get("content-type") || "") && !/\.m3u8?$/i.test(new URL(res.url).pathname)) return;
     const { segments: list } = parseMedia(await res.clone().text(), res.url);
-    // The first segment describes the tracks, and a file shared by several can't be replaced.
+    // A file shared by several segments is read in parts, the normal way.
     const uses = new Map();
     for (const s of list) uses.set(s.url, (uses.get(s.url) || 0) + 1);
-    for (const s of list.slice(1)) if (uses.get(s.url) === 1 && !s.byteRange) segments.set(s.url, s);
+    list.forEach((s, i) => {
+      if (uses.get(s.url) > 1 || s.byteRange) return;
+      // The first segment describes the tracks, so it can't be left out.
+      segments.set(s.url, { ...s, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbour: list[i + 1]?.url ?? list[i - 1]?.url });
+    });
   }
 
-  async function filler(seg, init) {
-    let data = emptyMp4();
-    if (seg.key) {
-      const raw = await fetchBytes(seg.key.uri, { credentials: "include", signal: init.signal });
-      const key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["encrypt"]);
-      data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv: ivFor(seg) }, key, data));
+  let pace = 0; // seconds between requests
+  let nextStart = 0;
+  let good = 1; // good answers in a row
+  let lastGood = Date.now();
+
+  async function request(url, retrying) {
+    const at = Math.max(Date.now(), nextStart);
+    nextStart = at + pace * 1000;
+    await wait((at - Date.now()) / 1000, stop.signal);
+    const init = { credentials: "include", signal: stop.signal, ...(retrying && { cache: "no-store" }) };
+    try {
+      const bytes = await fetchBytes(url, init, { retries: 0 });
+      lastGood = Date.now();
+      if (++good % 10 === 0) pace = pace > 0.5 ? pace / 2 : 0;
+      return bytes;
+    } catch (e) {
+      if (e.final) {
+        if (good) pace = Math.min(SLOWEST, pace ? pace * 2 : 0.5); // once per outage, not per failure
+        good = 0;
+      }
+      throw e;
     }
-    return new Response(data, { status: 206, headers: { "Content-Range": `bytes 0-${data.length - 1}/${data.length}` } });
+  }
+
+  async function download(url) {
+    const seg = segments.get(url);
+    const started = Date.now();
+    let othersWork = 0;
+    for (let failures = 0; ; ) {
+      try {
+        return await request(url, failures > 0);
+      } catch (e) {
+        const gone = e.status === 404 || e.status === 410;
+        if (!gone && !e.final) throw e;
+        failures++;
+        // Is it only this segment, or the whole server? The next one tells them apart.
+        if (!gone && failures >= 3 && seg.neighbour) {
+          const ok = await request(seg.neighbour, true).then((b) => keep(seg.neighbour, Promise.resolve(b)), () => false);
+          stop.signal.throwIfAborted();
+          if (ok) othersWork++;
+        }
+        if (gone || othersWork >= 3) {
+          if (!seg.replaceable || gaps.size >= MAX_GAPS) throw gaps.size ? new Error(`${e.message} Ya faltaban ${gaps.size} fragmentos.`) : e;
+          gaps.set(url, seg);
+          return filler(seg);
+        }
+        if (Date.now() - Math.max(lastGood, started) > PATIENCE * 1000) throw e;
+        onRetry();
+        const pause = COOLDOWN[Math.min(failures, COOLDOWN.length) - 1];
+        nextStart = Math.max(nextStart, Date.now() + pause * 1000); // every request waits, not only this one
+      }
+    }
+  }
+
+  function keep(url, promise) {
+    cache.delete(url);
+    cache.set(url, promise);
+    promise.catch(() => cache.delete(url));
+    for (const old of cache.keys()) if (cache.size > KEEP) cache.delete(old);
+    return promise;
+  }
+
+  async function filler(seg) {
+    const data = emptyMp4();
+    if (!seg.key) return data;
+    const raw = await fetchBytes(seg.key.uri, { credentials: "include", signal: stop.signal });
+    const key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["encrypt"]);
+    return new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv: ivFor(seg) }, key, data));
   }
 
   const fetchFn = async (url, init) => {
     const href = String(url);
-    const seg = segments.get(href);
-    const fromStart = /^bytes=0-/.test(new Headers(init.headers).get("range") || "bytes=0-");
-    const replaceable = seg && fromStart && (!seg.key || seg.key.method === "AES-128");
-    if (replaceable && gaps.has(href)) return filler(seg, init);
-    let res, error;
-    try {
-      // Don't insist as long once the server has already lost a segment.
-      res = await fetchRetry(url, init, { onRetry, alternateRange: fromStart, ...(gaps.size && { retries: 3 }) });
+    if (!segments.has(href)) {
+      const res = await fetchRetry(url, init, { onRetry });
       if (res.ok) await learn(res);
-      if (res.status !== 404 && res.status !== 410) return res;
-    } catch (e) {
-      if (!e.final) throw e;
-      error = e;
-    }
-    if (!replaceable || gaps.size >= MAX_GAPS) {
-      if (error) throw error;
       return res;
     }
-    gaps.set(href, seg);
-    return filler(seg, init);
+    let bytes;
+    try {
+      bytes = await (cache.get(href) || keep(href, download(href)));
+    } catch (e) {
+      throw Object.assign(e, { final: true }); // it was already retried here
+    }
+    const [, from, to] = /^bytes=(\d+)-(\d*)/.exec(new Headers(init.headers).get("range") || "bytes=0-");
+    const start = Number(from);
+    if (start >= bytes.length) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${bytes.length}` } });
+    const end = Math.min(to ? Number(to) : Infinity, bytes.length - 1);
+    return new Response(bytes.subarray(start, end + 1), { status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` } });
   };
 
   return {
     options: { ...base, fetchFn },
+    stop: () => stop.abort(),
     // Missing parts in seconds, joined when they touch: [{ start, end }]
     missing() {
       const out = [];

@@ -170,7 +170,8 @@ async function fetchToFile({ jobId, url, mime }) {
 
 async function downloadHls({ jobId, url, quality }) {
   const { root, handle, writable } = await openJobFile(jobId);
-  const source = hlsSource(() => reportRetry(jobId));
+  let percent = 0;
+  const source = hlsSource(() => report(jobId, { stage: "retrying", percent }));
   const input = new Input({ source: new UrlSource(url, sourceOptions(source.options)), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
@@ -179,6 +180,7 @@ async function downloadHls({ jobId, url, quality }) {
     cancel: () => {
       cancelled = true;
       conversion?.cancel().catch(() => {});
+      source.stop();
       input.dispose(); // stops the requests, also one waiting to retry
     },
   });
@@ -201,9 +203,10 @@ async function downloadHls({ jobId, url, quality }) {
     if (cancelled) throw new Error("Cancelado");
     let last = 0;
     conversion.onProgress = (p) => {
+      percent = Math.floor(p * 100);
       if (Date.now() - last > 400) {
         last = Date.now();
-        report(jobId, { percent: Math.floor(p * 100) });
+        report(jobId, { percent });
       }
     };
     await conversion.execute();
@@ -213,6 +216,7 @@ async function downloadHls({ jobId, url, quality }) {
     throw cancelled ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
+    source.stop();
     input.dispose();
   }
   return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing() };

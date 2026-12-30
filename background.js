@@ -484,7 +484,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     const t = msg.recorded, mm = Math.floor(t / 60), ss = String(t % 60).padStart(2, "0");
     text = `Grabando… ${mm}:${ss} · ${mb(msg.bytes || 0)} MB`;
   } else if (msg.stage === "merging") text = "Uniendo audio y video…";
-  else if (msg.stage === "retrying") text = "El servidor falló, reintentando…";
+  else if (msg.stage === "retrying") text = `El servidor falló, reintentando…${msg.percent ? ` (va en ${msg.percent}%)` : ""}`;
   else if (msg.percent != null) text = `Descargando ${msg.percent}%`;
   else if (msg.total) text = `Descargando ${Math.floor((100 * msg.done) / msg.total)}%`;
   else text = `Descargando ${mb(msg.done)} MB`;
