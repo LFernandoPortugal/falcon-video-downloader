@@ -36,26 +36,35 @@ export function parseMaster(text, base) {
 
 export function parseMedia(text, base) {
   const lines = text.split(/\r?\n/).map((l) => l.trim());
-  let seq = 0, target = 4, key = null, map = null, start = 0, duration = 0, byteRange = false;
+  let seq = 0, target = 4, key = null, map = null, start = 0, duration = 0, byteRange = null, mapRange = null;
+  const ends = new Map(); // url -> where its last part ends
   const segments = [];
   for (const l of lines) {
     if (l.startsWith("#EXT-X-MEDIA-SEQUENCE:")) seq = Number(l.split(":")[1]);
     else if (l.startsWith("#EXT-X-TARGETDURATION:")) target = Number(l.split(":")[1]) || 4;
     else if (l.startsWith("#EXTINF:")) duration = parseFloat(l.slice(8)) || 0;
-    else if (l.startsWith("#EXT-X-BYTERANGE:")) byteRange = true;
+    else if (l.startsWith("#EXT-X-BYTERANGE:")) byteRange = l.slice(17);
     else if (l.startsWith("#EXT-X-KEY:")) {
       const a = attrs(l.slice(11));
       key = a.METHOD === "NONE" ? null : { method: a.METHOD, uri: a.URI && new URL(a.URI, base).href, iv: a.IV };
     } else if (l.startsWith("#EXT-X-MAP:")) {
       const a = attrs(l.slice(11));
       map = new URL(a.URI, base).href;
+      const [length, offset] = (a.BYTERANGE || "").split("@").map(Number);
+      mapRange = length ? { offset: offset || 0, length } : null;
     } else if (l && !l.startsWith("#")) {
-      segments.push({ seq: seq + segments.length, url: new URL(l, base).href, key, start, duration, byteRange });
+      const url = new URL(l, base).href;
+      if (byteRange) {
+        const [length, offset] = byteRange.split("@");
+        byteRange = { offset: offset === undefined ? ends.get(url) || 0 : Number(offset), length: Number(length) };
+        ends.set(url, byteRange.offset + byteRange.length);
+      }
+      segments.push({ seq: seq + segments.length, url, key, start, duration, byteRange });
       start += duration;
-      byteRange = false;
+      byteRange = null;
     }
   }
-  return { segments, target, map, ended: /#EXT-X-ENDLIST/.test(text) };
+  return { segments, target, map, mapRange, ended: /#EXT-X-ENDLIST/.test(text) };
 }
 
 export function ivFor(seg) {

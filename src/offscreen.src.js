@@ -12,6 +12,7 @@ import { hlsSource } from "./gaps.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
+const diagnostics = new Map(); // jobId -> function that describes what the job requested
 
 const sourceOptions = (extra = retryingSource()) => ({ requestInit: { credentials: "include" }, parallelism: 6, ...extra });
 
@@ -171,9 +172,9 @@ async function fetchToFile({ jobId, url, mime }) {
 }
 
 // Asks the page's own content script for a file, through the service worker.
-async function pageFetch(jobId, url, signal) {
+async function pageFetch(jobId, url, range, signal) {
   const timeout = new Promise((r) => setTimeout(r, 60000, null));
-  const r = await Promise.race([chrome.runtime.sendMessage({ type: "pageFetch", jobId, url }).catch(() => null), timeout]);
+  const r = await Promise.race([chrome.runtime.sendMessage({ type: "pageFetch", jobId, url, range }).catch(() => null), timeout]);
   signal.throwIfAborted();
   if (r?.data) return Uint8Array.fromBase64 ? Uint8Array.fromBase64(r.data) : Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
   const name = new URL(url).pathname.split("/").pop();
@@ -186,8 +187,10 @@ async function downloadHls({ jobId, url, quality, cookies }) {
   const source = hlsSource({
     onRetry: () => report(jobId, { stage: "retrying", percent }),
     cookies,
-    pageFetch: (u, signal) => pageFetch(jobId, u, signal),
+    pageFetch: (u, range, signal) => pageFetch(jobId, u, range, signal),
   });
+  diagnostics.set(jobId, source.diagnostic);
+  for (const old of diagnostics.keys()) if (diagnostics.size > 5) diagnostics.delete(old);
   const input = new Input({ source: new UrlSource(url, sourceOptions(source.options)), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: new StreamTarget(writable, { chunked: true }) });
   let conversion;
@@ -311,7 +314,7 @@ function explain(e) {
   return String(e?.message || e || "error desconocido"); // the service worker looks for the exact word "Cancelado"
 }
 
-const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status };
+const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status, diagnostic: async ({ jobId }) => ({ job: diagnostics.get(jobId)?.() ?? null }) };
 
 // Chrome may stop the service worker at any moment, so a job doesn't depend on it: the result is
 // sent as a message, which starts the worker again, and repeated until the worker takes it.

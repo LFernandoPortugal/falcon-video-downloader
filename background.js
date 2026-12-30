@@ -212,6 +212,46 @@ async function addMedia(tabId, item) {
   saveState();
 }
 
+// ---------- Diagnostic ----------
+// The latest segment requests of each side, to compare what the page's player and the extension send
+// and get. Kept only in memory, without cookies or access keys, until the user copies the report.
+
+const segmentLog = { page: [], extension: [] };
+const SECRET = /^(cookie|set-cookie|authorization|.*(token|secret|key|auth).*)$/i;
+
+// Hides the values of queries and path tokens.
+function redact(text) {
+  return String(text).replace(/([\w-]+)=([^&\s"',/]+)/g, (all, name, value) => (/token|sig|key|auth|expires|policy|hash|session|user|id/i.test(name) || value.length > 24 ? `${name}=…` : all));
+}
+
+function noteSegment(d, sent) {
+  if (!SEGMENT_EXT.includes(extOf(d.url.split(/[?#]/)[0]))) return;
+  const side = d.tabId >= 0 ? "page" : d.initiator === `chrome-extension://${chrome.runtime.id}` ? "extension" : null;
+  if (!side) return;
+  const list = segmentLog[side];
+  const plain = (headers) => Object.fromEntries((headers || []).map((h) => [h.name.toLowerCase(), SECRET.test(h.name) ? "(oculto)" : redact(h.value || "")]));
+  list.push({ at: new Date(d.timeStamp).toISOString().slice(11, 19), url: redact(d.url), status: d.statusCode, cache: d.fromCache, type: d.type, sent: plain(sent), got: plain(d.responseHeaders) });
+  // Keep the last good ones and the last failures.
+  const same = list.filter((x) => x.status >= 400 === d.statusCode >= 400);
+  if (same.length > 6) list.splice(list.indexOf(same[0]), 1);
+}
+
+async function diagnostic(tabId, key) {
+  const item = tabs.get(tabId)?.get(key);
+  const jobId = progress.get(key)?.jobId;
+  const r = jobId && (await offscreen({ type: "diagnostic", jobId }).catch(() => null));
+  const report = {
+    version: chrome.runtime.getManifest().version,
+    browser: navigator.userAgent,
+    message: progress.get(key)?.text,
+    item: item && { url: item.url, kind: item.kind, mime: item.mime, live: item.live, isMaster: item.isMaster, qualities: item.qualities, frameId: item.frameId, cookies: !!item.own?.cookie, own: Object.keys(item.own || {}) },
+    job: r?.job ?? null,
+    page: segmentLog.page,
+    extension: segmentLog.extension,
+  };
+  return JSON.stringify(report, (_, v) => (typeof v === "string" ? redact(v) : v), 1);
+}
+
 chrome.webRequest.onSendHeaders.addListener(
   (d) => {
     const now = Date.now();
@@ -228,6 +268,7 @@ chrome.webRequest.onResponseStarted.addListener(
   (d) => {
     const sent = requestHeaders.get(d.requestId);
     requestHeaders.delete(d.requestId);
+    noteSegment(d, sent?.headers);
     if (d.tabId < 0 || d.statusCode < 200 || d.statusCode > 299) return;
 
     let url;
@@ -583,7 +624,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     await restored;
     const { tabId, frameId } = running.get(msg.jobId)?.item || {};
     if (tabId == null) return null;
-    return chrome.tabs.sendMessage(tabId, { type: "fetchFile", url: msg.url }, { frameId: frameId || 0 });
+    return chrome.tabs.sendMessage(tabId, { type: "fetchFile", url: msg.url, range: msg.range }, { frameId: frameId || 0 });
   })().then(reply, () => reply(null));
   return true;
 });
@@ -1187,6 +1228,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       return { ok: true };
     }
     const item = tabs.get(msg.tabId)?.get(msg.key);
+    if (msg.type === "diagnostic") return { text: await diagnostic(msg.tabId, msg.key) };
     if (msg.type === "cancel") {
       const helperJob = cancelHelper(msg.key);
       if (helperJob) {

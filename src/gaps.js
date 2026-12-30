@@ -1,6 +1,5 @@
 // Downloads the segments of an HLS stream, patiently, and lets it finish when the server never
-// delivers one: that segment is
-// replaced by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
+// delivers one: that segment is replaced by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
 
 import { parseMedia, ivFor } from "./live.js";
 import { fetchRetry, fetchBytes, retryingSource, wait } from "./net.js";
@@ -18,12 +17,16 @@ function box(type, ...parts) {
   return out;
 }
 
-function emptyMp4() {
+// `size`: exact length, for a segment that is a part of a bigger file.
+function emptyMp4(size) {
   const mvhd = new Uint8Array(100); // version 0
   const v = new DataView(mvhd.buffer);
   v.setUint32(12, 1000); // timescale
   v.setUint32(96, 1); // next track id
-  return box("", box("ftyp", new TextEncoder().encode("isom\0\0\0\0isom")), box("moov", box("mvhd", mvhd))).slice(8);
+  const head = [box("ftyp", new TextEncoder().encode("isom\0\0\0\0isom")), box("moov", box("mvhd", mvhd))];
+  const pad = size ? size - head[0].length - head[1].length : 0;
+  if (pad >= 8) head.push(box("free", new Uint8Array(pad - 8)));
+  return box("", ...head).slice(8);
 }
 
 // Seconds to wait after each failure in a row. Asking again quickly only makes a busy server refuse more.
@@ -32,7 +35,10 @@ const PATIENCE = 10 * 60; // seconds without a single good segment before giving
 const SLOWEST = 4; // seconds between requests, about what a player does
 const KEEP = 6; // downloaded segments kept in memory for further reads
 
-// Segments are requested like a player does: whole, without Range, and slower when the server starts failing.
+const idOf = (url, range) => (range ? `${url}#${range.offset}+${range.length}` : url);
+
+// Segments are requested like a player does: without Range, or with the exact one the playlist gives,
+// and slower when the server starts failing.
 // When a segment fails, it is asked for again another way:
 // - with and without cookies, which also makes Chrome open a different connection, in case that one goes to a bad server;
 // - from the page itself (`pageFetch`), exactly like its player, sharing its connection and cache.
@@ -41,25 +47,36 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   const modes = cookies ? ["include", "omit"] : ["omit", "include"];
   const routes = [...modes, ...(pageFetch ? ["page"] : [])];
   let route = 0;
-  const segments = new Map(); // url -> segment, from every playlist read
-  const gaps = new Map(); // url -> segment
-  const inParts = new Set(); // urls of files that hold several segments
-  const cache = new Map(); // url -> promise of its bytes
+  const segments = new Map(); // id -> segment, from every playlist read
+  const parts = new Map(); // url of a file that holds several segments -> its segments
+  const gaps = new Map(); // id -> segment
+  const cache = new Map(); // id -> promise of its bytes
+  const playlists = []; // for the diagnostic
+  const log = [];
   const stop = new AbortController();
   const base = retryingSource({ onRetry });
 
   async function learn(res) {
     const type = res.headers.get("content-type") || "";
-    if (/^(video|audio)\//i.test(type) && !/mpegurl/i.test(type)) return;
+    if (/^(video|audio)\//i.test(type) && !/mpegurl/i.test(type) && !/\.m3u8?$/i.test(new URL(res.url).pathname)) return;
     if (Number(res.headers.get("content-length")) > 20e6) return;
     const text = await res.clone().text(); // servers label playlists in many ways, so look inside
     if (!text.trimStart().startsWith("#EXTM3U")) return;
-    const { segments: list } = parseMedia(text, res.url);
+    playlists.push({ url: res.url, type, lines: text.split(/\r?\n/).slice(0, 25) });
+    const { segments: list, map, mapRange } = parseMedia(text, res.url);
+    const add = (seg) => {
+      const id = idOf(seg.url, seg.byteRange);
+      if (segments.has(id)) return;
+      segments.set(id, seg);
+      if (!seg.byteRange) return;
+      if (!parts.has(seg.url)) parts.set(seg.url, []);
+      parts.get(seg.url).push(seg);
+    };
+    if (map) add({ url: map, byteRange: mapRange, key: null, replaceable: false });
     list.forEach((s, i) => {
-      // A file that holds several segments is read in parts, the normal way.
-      if (s.byteRange) return void inParts.add(s.url);
+      const next = list[i + 1] ?? list[i - 1];
       // The first segment describes the tracks, so it can't be left out.
-      segments.set(s.url, { ...s, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbour: list[i + 1]?.url ?? list[i - 1]?.url });
+      add({ ...s, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbour: next && idOf(next.url, next.byteRange) });
     });
   }
 
@@ -68,17 +85,30 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   let good = 1; // good answers in a row
   let lastGood = Date.now();
 
-  async function request(url) {
+  async function request(id) {
+    const { url, byteRange } = segments.get(id);
+    const range = byteRange && `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
     const at = Math.max(Date.now(), nextStart);
     nextStart = at + pace * 1000;
     await wait((at - Date.now()) / 1000, stop.signal);
     const way = routes[route];
+    const began = Date.now();
+    const note = (result) => {
+      log.push({ at: new Date(began).toISOString().slice(11, 19), ms: Date.now() - began, file: url.split("/").pop(), way, range, ...result });
+      if (log.length > 40) log.splice(5, 1); // the first ones and the latest
+    };
     try {
-      const bytes = way === "page" ? await pageFetch(url, stop.signal) : await fetchBytes(url, { credentials: way, signal: stop.signal }, { retries: 0 });
+      let bytes =
+        way === "page"
+          ? await pageFetch(url, range, stop.signal)
+          : await fetchBytes(url, { credentials: way, headers: range ? { Range: range } : {}, signal: stop.signal }, { retries: 0 });
+      if (byteRange && bytes.length > byteRange.length) bytes = bytes.slice(byteRange.offset, byteRange.offset + byteRange.length); // the server sent it whole
+      note({ bytes: bytes.length });
       lastGood = Date.now();
       if (++good % 10 === 0) pace = pace > 0.5 ? pace / 2 : 0;
       return bytes;
     } catch (e) {
+      note({ error: e.message, ...e.info });
       if (e.final) {
         if (good) pace = Math.min(SLOWEST, pace ? pace * 2 : 0.5); // once per outage, not per failure
         good = 0;
@@ -87,13 +117,13 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     }
   }
 
-  async function download(url) {
-    const seg = segments.get(url);
+  async function download(id) {
+    const seg = segments.get(id);
     const started = Date.now();
     let othersWork = 0;
     for (let failures = 0; ; ) {
       try {
-        return await request(url);
+        return await request(id);
       } catch (e) {
         const gone = e.status === 404 || e.status === 410;
         const refused = e.status === 401 || e.status === 403;
@@ -113,7 +143,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
         }
         if (gone || othersWork >= 3) {
           if (!seg.replaceable || gaps.size >= maxGaps(segments.size)) throw gaps.size ? new Error(`${e.message} Ya faltaban ${gaps.size} fragmentos.`) : e;
-          gaps.set(url, seg);
+          gaps.set(id, seg);
           return filler(seg);
         }
         if (Date.now() - Math.max(lastGood, started) > PATIENCE * 1000) throw e;
@@ -124,17 +154,18 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     }
   }
 
-  function keep(url, promise) {
-    cache.delete(url);
-    cache.set(url, promise);
+  function keep(id, promise) {
+    cache.delete(id);
+    cache.set(id, promise);
     promise.catch(() => {}); // a failure stays too: it was final, and asking again would repeat every wait
     for (const old of cache.keys()) if (cache.size > KEEP) cache.delete(old);
     return promise;
   }
 
   async function filler(seg) {
-    const data = emptyMp4();
-    if (!seg.key) return data;
+    const size = seg.byteRange?.length;
+    if (!seg.key) return emptyMp4(size);
+    const data = emptyMp4(size && size - 1); // encrypting adds at least one byte
     const raw = await fetchBytes(seg.key.uri, { credentials: modes[0], signal: stop.signal });
     const key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["encrypt"]);
     return new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv: ivFor(seg) }, key, data));
@@ -143,33 +174,44 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   const fetchFn = async (url, init) => {
     const href = new URL(String(url)).href; // the same spelling as in `segments`
     const range = new Headers(init.headers).get("range") || "bytes=0-";
-    if (!segments.has(href)) {
+    const [, from, to] = /^bytes=(\d+)-(\d*)/.exec(range);
+    const start = Number(from);
+    const part = parts.get(href)?.find(({ byteRange: r }) => start >= r.offset && start < r.offset + r.length);
+    const seg = part || (parts.has(href) ? null : segments.get(href));
+    if (!seg) {
       init = { ...init, credentials: modes[0] };
       // Players ask for whole files, and some servers fail when a range is asked for.
-      if (range === "bytes=0-" && !inParts.has(href)) {
+      if (range === "bytes=0-" && !parts.has(href)) {
         init.headers = new Headers(init.headers);
         init.headers.delete("range");
       }
-      const res = await fetchRetry(href, init, { onRetry });
+      const res = await fetchRetry(href, init, { onRetry }).catch((e) => {
+        log.push({ at: new Date().toISOString().slice(11, 19), file: href.split("/").pop(), way: "other", range, error: e.message, ...e.info });
+        throw e;
+      });
       if (res.ok) await learn(res);
       return res;
     }
+    const id = idOf(href, seg.byteRange);
     let bytes;
     try {
-      bytes = await (cache.get(href) || keep(href, download(href)));
+      bytes = await (cache.get(id) || keep(id, download(id)));
     } catch (e) {
       throw Object.assign(e, { final: true }); // it was already retried here
     }
-    const [, from, to] = /^bytes=(\d+)-(\d*)/.exec(range);
-    const start = Number(from);
-    if (start >= bytes.length) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${bytes.length}` } });
-    const end = Math.min(to ? Number(to) : Infinity, bytes.length - 1);
-    return new Response(bytes.subarray(start, end + 1), { status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` } });
+    // Positions are given in the whole file; it ends where its last part does.
+    const offset = seg.byteRange?.offset || 0;
+    const last = Math.max(0, ...(parts.get(href) || []).map(({ byteRange: r }) => r.offset + r.length));
+    const total = last || bytes.length;
+    if (start - offset >= bytes.length) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+    const end = Math.min(to ? Number(to) : Infinity, offset + bytes.length - 1);
+    return new Response(bytes.subarray(start - offset, end - offset + 1), { status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${total}` } });
   };
 
   return {
     options: { ...base, fetchFn },
     stop: () => stop.abort(),
+    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), log }),
     // Missing parts in seconds, joined when they touch: [{ start, end }]
     missing() {
       const out = [];

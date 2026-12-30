@@ -53,6 +53,18 @@ function showProgress(el, text, saved, key) {
     a.addEventListener("click", () => send({ type: "openFile", key }));
     el.append(" ", a);
   }
+  if (text.startsWith("Error") || text.startsWith("Listo, pero")) {
+    const b = document.createElement("button");
+    b.className = "link";
+    b.textContent = "Copiar diagnóstico";
+    b.title = "Copia los detalles técnicos del fallo, sin cookies ni claves, para poder pegarlos";
+    b.addEventListener("click", async () => {
+      const r = await send({ type: "diagnostic", key });
+      await navigator.clipboard.writeText(r.text);
+      b.textContent = "Copiado ✓";
+    });
+    el.append(" ", b);
+  }
 }
 
 // "Already downloaded" note, with a way to reach the file.

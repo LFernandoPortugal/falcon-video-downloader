@@ -55,13 +55,13 @@ const fileName = (url) => new URL(url instanceof Request ? url.url : url).pathna
 async function withRetries(url, init, { retries = DELAYS.length, onRetry } = {}, read) {
   const signal = init.signal;
   for (let attempt = 0; ; attempt++) {
-    let failure, retryAfter = 0;
+    let failure, info, retryAfter = 0;
     try {
       const res = await fetchAlive(url, init);
       if (!PASSING.has(res.status)) return await read(res);
       failure = `El servidor respondió ${res.status}`;
       retryAfter = Number(res.headers.get("retry-after")) || 0;
-      res.body?.cancel().catch(() => {});
+      info = { status: res.status, headers: Object.fromEntries(res.headers), body: (await res.text().catch(() => "")).slice(0, 300) };
     } catch (e) {
       // fetch and body reads report a lost connection as TypeError; anything else is final.
       if (signal?.aborted || !(e instanceof TypeError)) throw e;
@@ -69,7 +69,7 @@ async function withRetries(url, init, { retries = DELAYS.length, onRetry } = {},
     }
     if (attempt >= retries) {
       const tries = attempt ? ` después de ${attempt + 1} intentos` : "";
-      throw Object.assign(new Error(`${failure} en ${fileName(url)}${tries}. Prueba de nuevo en unos minutos.`), { final: true });
+      throw Object.assign(new Error(`${failure} en ${fileName(url)}${tries}. Prueba de nuevo en unos minutos.`), { final: true, info });
     }
     onRetry?.();
     await wait(Math.min(Math.max(DELAYS[Math.min(attempt, DELAYS.length - 1)], retryAfter), MAX_WAIT), signal);
@@ -82,7 +82,7 @@ export const fetchRetry = (url, init = {}, options) => withRetries(url, init, op
 // Returns the whole body, also retrying when the connection drops halfway.
 export const fetchBytes = (url, init = {}, options) =>
   withRetries(url, init, options, async (res) => {
-    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status} en ${fileName(url)}`), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status} en ${fileName(url)}`), { status: res.status, info: { status: res.status, headers: Object.fromEntries(res.headers) } });
     return new Uint8Array(await new Response(res.body).arrayBuffer());
   });
 

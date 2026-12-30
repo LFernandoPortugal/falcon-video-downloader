@@ -114,8 +114,8 @@
 
   // ---------- Segments the server only gives to the page ----------
 
-  async function fetchFile(url) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(50000) });
+  async function fetchFile(url, range) {
+    const res = await fetch(url, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(50000) });
     if (!res.ok) return { status: res.status };
     const reader = new FileReader();
     const done = new Promise((resolve, reject) => ((reader.onload = resolve), (reader.onerror = reject)));
@@ -126,7 +126,7 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === "fetchFile") {
-      fetchFile(msg.url).then(reply, () => reply(null));
+      fetchFile(msg.url, msg.range).then(reply, () => reply(null));
       return true;
     }
     if (msg.type === "clickedVideo") reply(describe());
