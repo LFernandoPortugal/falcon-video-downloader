@@ -21,10 +21,11 @@ A free, open source Chrome extension that finds the videos on the page you are w
 - Detects video and audio files (MP4, WebM, MKV, MOV, MP3, M4A and more), HLS (`.m3u8`) and DASH (`.mpd`).
 - Downloads with a **right click** on a video, without opening the window.
 - Shows the duration and resolution, and groups the qualities of one video in a single row.
-- Downloads HLS and DASH in the quality you choose and joins them into an MP4 inside the browser, without re-encoding. HLS with AES-128 encryption works too.
+- Downloads HLS and DASH in the quality you choose and joins them into an MP4 inside the browser, without re-encoding, fetching several segments at once. HLS with AES-128 encryption works too.
 - Records live streams (HLS): press **Grabar** (Record), then ■ to stop and save.
 - Remembers what you downloaded: it tells you when a video is a repeat and takes you to the file from **Historial** (History).
 - Saves everything in a folder inside Downloads (`Falcon`, or the one you choose in **Ajustes**, Settings), with one subfolder per site if you like.
+- Plays a sound when a download finishes, even if you are in another tab or window. You can turn it off in **Ajustes** (Settings).
 
 All of that works without installing anything else. Only YouTube, other sites that need yt-dlp, and MP3 audio extraction require the [optional Windows helper](#windows-helper-optional).
 
@@ -82,6 +83,7 @@ It is JavaScript with no framework. Only `offscreen.js` is compiled; the steps a
 | `background.js` | Detects videos and coordinates downloads |
 | `page.js` | On the page: which video was right-clicked, and the progress notice |
 | `library.js` | Download history and destination folder |
+| `sound.js` | Sounds when a download ends |
 | `ytdlp.js` | Keeps the helper's yt-dlp up to date |
 | `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | The extension's window |
 | `update.js`, `actualizar.html`, `actualizar.js` | New version notice and update steps |

@@ -19,10 +19,11 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 - Detecta archivos de video y audio (MP4, WebM, MKV, MOV, MP3, M4A y más), HLS (`.m3u8`) y DASH (`.mpd`).
 - Descarga con **clic derecho** sobre un video, sin abrir la ventana.
 - Muestra la duración y la resolución, y une las calidades de un mismo video en una fila.
-- Descarga HLS y DASH en la calidad que elijas y los une en un MP4 dentro del navegador, sin recodificar. También HLS con cifrado AES-128.
+- Descarga HLS y DASH en la calidad que elijas y los une en un MP4 dentro del navegador, sin recodificar, con varios fragmentos a la vez. También HLS con cifrado AES-128.
 - Graba transmisiones en vivo (HLS): pulsa **Grabar** y luego ■ para detener y guardar.
 - Recuerda lo que ya bajaste: te avisa si un video se repite y te lleva al archivo desde **Historial**.
 - Guarda todo en una carpeta dentro de Descargas (`Falcon`, o la que elijas en **Ajustes**), con una subcarpeta por sitio si quieres.
+- Suena cuando termina una descarga, aunque estés en otra pestaña o ventana. Puedes quitarlo en **Ajustes**.
 
 Todo eso funciona sin instalar nada más. Solo YouTube, otros sitios que necesitan yt-dlp y el audio en MP3 requieren el [ayudante opcional para Windows](#ayudante-para-windows-opcional).
 
@@ -80,13 +81,14 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | `background.js` | Detecta los videos y coordina las descargas |
 | `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
 | `library.js` | Historial y carpeta de destino |
+| `sound.js` | Sonidos al terminar una descarga |
 | `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
 | `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | Ventana de la extensión |
 | `update.js`, `actualizar.html`, `actualizar.js` | Aviso de versión nueva y pasos para actualizar |
 | `src/offscreen.src.js` | Lee los videos y une HLS en MP4 |
 | `src/dash.js`, `src/live.js` | Descarga DASH y graba transmisiones en vivo |
 | `src/net.js` | Reintenta cuando el servidor falla un momento |
-| `src/gaps.js` | Baja los fragmentos HLS, con pausas si el servidor falla, y termina aunque falte alguno |
+| `src/gaps.js` | Baja los fragmentos HLS, varios a la vez, con pausas si el servidor falla, y termina aunque falte alguno |
 | `ayudante/` | Ayudante opcional para Windows |
 
 Los errores y las ideas son bienvenidos en [Issues](https://github.com/LFernandoPortugal/falcon-video-downloader/issues).

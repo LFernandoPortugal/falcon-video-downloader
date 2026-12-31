@@ -36,6 +36,13 @@ const PATIENCE = 10 * 60; // seconds without a single good segment before giving
 const SLOWEST = 4; // seconds between requests, about what a player does
 const KEEP = 6; // downloaded segments kept in memory for further reads
 
+// Once hurry() is called, the segments that come next are requested while the current one is being joined.
+// It starts gently and stops when the server has trouble.
+const LANES = 6; // requests ahead at the same time, among every download
+const WINDOW = 16; // segments ahead of the current one
+const WINDOW_BYTES = 64e6; // memory they may take
+let busy = 0; // requests ahead right now
+
 const idOf = (url, range) => (range ? `${url}#${range.offset}+${range.length}` : url);
 
 // Segments are requested like a player does: without Range, or with the exact one the playlist gives,
@@ -55,6 +62,11 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   const variants = new Map(); // url of the playlist of a quality -> every quality of that video
   const siblings = new Map(); // url of a playlist -> promise of its segments
   const cache = new Map(); // id -> promise of its bytes
+  const orders = new Map(); // url of a playlist -> ids of its segments
+  const places = new Map(); // url of a playlist -> position being read
+  const ahead = new Map(); // id -> promise of its bytes, requested before it was needed
+  const failedAhead = new Set(); // ids left for when their turn comes
+  let patient = null; // id of the failed one that is being insisted on before its turn
   const playlists = []; // for the diagnostic
   const log = [];
   const stop = new AbortController();
@@ -83,10 +95,11 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
       parts.get(seg.url).push(seg);
     };
     if (map) add({ url: map, byteRange: mapRange, key: null, replaceable: false });
+    orders.set(res.url, list.map((s) => idOf(s.url, s.byteRange)));
     list.forEach((s, i) => {
       const near = [1, 3, 8, -1, -3].map((d) => list[i + d]).filter(Boolean);
       // The first segment describes the tracks, so it can't be left out.
-      add({ ...s, playlist: res.url, plain: !s.key && !s.byteRange && !map, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbours: near.map((s) => idOf(s.url, s.byteRange)) });
+      add({ ...s, playlist: res.url, index: i, plain: !s.key && !s.byteRange && !map, replaceable: i > 0 && (!s.key || s.key.method === "AES-128"), neighbours: near.map((s) => idOf(s.url, s.byteRange)) });
     });
   }
 
@@ -94,6 +107,13 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   let nextStart = 0;
   let good = 1; // good answers in a row
   let lastGood = Date.now();
+  let slowedAt = 0;
+  let hurried = false;
+  let lanes = 2; // grows with each good segment, up to `ceiling`
+  let ceiling = LANES; // halved each time the server fails, and slowly raised again
+  let inFlight = 0; // requests ahead of this download
+  let peak = 0; // for the diagnostic
+  let largest = 1;
 
   async function request(id) {
     const { url, byteRange } = segments.get(id);
@@ -115,16 +135,78 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
       if (byteRange && bytes.length > byteRange.length) bytes = bytes.slice(byteRange.offset, byteRange.offset + byteRange.length); // the server sent it whole
       note({ bytes: bytes.length });
       lastGood = Date.now();
+      largest = Math.max(largest, bytes.length);
       if (++good % 10 === 0) pace = pace > 0.5 ? pace / 2 : 0;
+      if (good % 30 === 0) ceiling = Math.min(LANES, ceiling + 1);
       return bytes;
     } catch (e) {
       note({ error: e.message, ...e.info });
       if (e.final) {
-        if (good) pace = Math.min(SLOWEST, pace ? pace * 2 : 0.5); // once per outage, not per failure
+        // Once per outage, not per failure: requests sent before slowing down say nothing new.
+        if (good && began > slowedAt) {
+          pace = Math.min(SLOWEST, pace ? pace * 2 : 0.5);
+          ceiling = Math.max(1, ceiling >> 1);
+          lanes = 1;
+          slowedAt = Date.now();
+        }
         good = 0;
       }
       throw e;
     }
+  }
+
+  // Requests the segments after the one being read. One that fails is asked for again with all the patience
+  // of download(): right away if no other is, so the rest goes on meanwhile, or else when its turn comes.
+  function fillAhead() {
+    if (!hurried || pace || stop.signal.aborted) return;
+    const reach = Math.max(1, Math.min(WINDOW, Math.floor(WINDOW_BYTES / largest)));
+    for (const [playlist, place] of places) {
+      for (const id of orders.get(playlist).slice(place + 1, place + 1 + reach)) {
+        if (busy >= LANES || ahead.size >= reach * places.size || inFlight >= lanes) return;
+        if (ahead.has(id) || cache.has(id) || failedAhead.has(id)) continue;
+        busy++;
+        peak = Math.max(peak, ++inFlight);
+        const promise = request(id);
+        ahead.set(id, promise);
+        promise
+          .then(
+            () => (lanes = Math.min(ceiling, lanes + 1)),
+            () => {
+              failedAhead.add(id);
+              if (!ahead.delete(id) || patient || stop.signal.aborted) return; // its turn may have come already
+              patient = id;
+              const insisting = download(id);
+              ahead.set(id, insisting);
+              insisting.catch(() => {}).finally(() => (patient = null));
+            }
+          )
+          .finally(() => {
+            busy--;
+            inFlight--;
+            fillAhead();
+          });
+      }
+    }
+  }
+
+  // The bytes of a segment whose turn has come.
+  function take(id) {
+    const { playlist, index } = segments.get(id);
+    if (hurried && orders.has(playlist)) {
+      places.set(playlist, index);
+      for (const old of ahead.keys()) {
+        const seg = segments.get(old);
+        if (old !== id && seg.playlist === playlist && seg.index < index) ahead.delete(old);
+      }
+    }
+    let bytes = cache.get(id);
+    if (!bytes) {
+      const early = ahead.get(id);
+      bytes = keep(id, !early ? download(id) : failedAhead.has(id) ? early : early.catch(() => download(id)));
+    }
+    ahead.delete(id);
+    fillAhead();
+    return bytes;
   }
 
   // The same seconds of the video in the closest quality that has them, better ones last. Null when there is none.
@@ -173,15 +255,19 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
         }
         // Is it only this segment, or the whole server? Another one tells them apart.
         const near = seg.neighbours?.[other % seg.neighbours.length];
+        let alive = false;
         if (!gone && near) {
           const ok = await request(near).then((b) => keep(near, Promise.resolve(b)), () => false);
           stop.signal.throwIfAborted();
+          alive = ok;
           if (ok) othersWork++;
           else other++;
         }
         // Another quality costs little, so it is tried before being fully sure.
         if (gone || othersWork >= 2) {
-          pace = 0; // only this segment is broken, so the rest doesn't need to go slowly
+          // Only this segment is broken, so the rest doesn't need to go slowly.
+          pace = 0;
+          ceiling = LANES;
           const twin = await fromOtherQuality(seg);
           if (twin) {
             lowered.set(id, { start: seg.start, duration: seg.duration, height: twin.height });
@@ -196,7 +282,12 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
         if (Date.now() - Math.max(lastGood, started) > PATIENCE * 1000) throw e;
         onRetry?.();
         const pause = COOLDOWN[Math.min(failures - routes.length, COOLDOWN.length - 1)];
-        nextStart = Math.max(nextStart, Date.now() + pause * 1000); // every request waits, not only this one
+        if (alive) {
+          // The server is fine, so only this segment waits.
+          pace = 0;
+          fillAhead();
+          await wait(pause, stop.signal);
+        } else nextStart = Math.max(nextStart, Date.now() + pause * 1000); // every request waits, not only this one
       }
     }
   }
@@ -242,7 +333,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     const id = idOf(href, seg.byteRange);
     let bytes;
     try {
-      bytes = await (cache.get(id) || keep(id, download(id)));
+      bytes = await take(id);
     } catch (e) {
       throw Object.assign(e, { final: true }); // it was already retried here
     }
@@ -258,7 +349,8 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   return {
     options: { ...base, fetchFn },
     stop: () => stop.abort(),
-    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), lowered: lowered.size, log }),
+    hurry: () => (hurried = true), // not from the start: choosing the quality reads a little of each one
+    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), lowered: lowered.size, parallel: peak, log }),
     // Parts of the video in seconds, joined when they touch: [{ start, end }]
     missing: () => join(gaps.values()),
     lowered: () => join(lowered.values()), // also with `height`

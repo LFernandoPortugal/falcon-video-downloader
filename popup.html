@@ -51,6 +51,11 @@
     <p class="note">Se guardará en: <span id="destination"></span></p>
     <label class="check"><input id="keep-history" type="checkbox" /> Guardar el historial de descargas</label>
     <p class="note">El historial se queda en este navegador. En ventanas de incógnito no se guarda.</p>
+    <div class="line">
+      <label class="check"><input id="sound" type="checkbox" /> Sonar cuando termine una descarga</label>
+      <button id="try-sound" type="button" class="link">Probar</button>
+    </div>
+    <p class="note">Si la descarga falla, suena un tono distinto, más grave.</p>
     <button type="submit">Guardar</button> <span id="settings-status" class="note" role="status"></span>
   </form>
   <template id="row">
