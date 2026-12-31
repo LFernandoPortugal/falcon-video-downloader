@@ -2,8 +2,9 @@
 // delivers one: that segment is taken from another quality, as players do. If none has it, it is replaced
 // by an MP4 without tracks, which Mediabunny passes over, leaving a gap in the video.
 
-import { parseMaster, parseMedia, ivFor } from "./live.js";
+import { attrs, parseMaster, parseMedia, ivFor } from "./live.js";
 import { fetchRetry, fetchBytes, retryingSource, wait } from "./net.js";
+import { lastName, partName } from "./parts.js";
 
 // More missing segments than this is a server that is down, not a few broken files.
 const maxGaps = (total) => Math.max(5, Math.floor(total * 0.02));
@@ -51,7 +52,8 @@ const idOf = (url, range) => (range ? `${url}#${range.offset}+${range.length}` :
 // - with and without cookies, which also makes Chrome open a different connection, in case that one goes to a bad server;
 // - from the page itself (`pageFetch`), exactly like its player, sharing its connection and cache.
 // The way that works is used from then on.
-export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
+// `parts`: where segments are kept as they arrive, and read from when a cut download goes on.
+export function hlsSource({ onRetry, cookies, pageFetch, parts: store } = {}) {
   const modes = cookies ? ["include", "omit"] : ["omit", "include"];
   const routes = [...modes, ...(pageFetch ? ["page"] : [])];
   let route = 0;
@@ -67,12 +69,33 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   const ahead = new Map(); // id -> promise of its bytes, requested before it was needed
   const failedAhead = new Set(); // ids left for when their turn comes
   let patient = null; // id of the failed one that is being insisted on before its turn
+  const tracks = new Map(); // url of a playlist -> what its list of qualities says of it
+  const checkedKeys = new Map(); // url of a key -> promise of whether it opens the kept segments
+  let reused = 0; // for the diagnostic
   const playlists = []; // for the diagnostic
   const log = [];
   const stop = new AbortController();
   const base = retryingSource({ onRetry });
 
-  async function learn(res) {
+  // Names each quality and audio by its description, which stays the same between visits, unlike addresses.
+  function nameTracks(text, base) {
+    const lines = text.split(/\r?\n/).map((l) => l.trim());
+    const used = new Map();
+    lines.forEach((l, i) => {
+      const media = l.startsWith("#EXT-X-MEDIA:");
+      if (!media && !l.startsWith("#EXT-X-STREAM-INF:")) return;
+      const a = attrs(l.slice(l.indexOf(":") + 1));
+      const uri = media ? a.URI : lines.slice(i + 1).find((x) => x && !x.startsWith("#"));
+      if (!uri) return;
+      const name = media ? ["media", a.TYPE, a["GROUP-ID"], a.NAME, a.LANGUAGE] : ["quality", a.RESOLUTION, a.BANDWIDTH, a.CODECS];
+      const same = used.get(name.join()) || 0;
+      used.set(name.join(), same + 1);
+      const { href } = new URL(uri, base);
+      if (!tracks.has(href)) tracks.set(href, [...name, same].join());
+    });
+  }
+
+  async function learn(res, href) {
     const type = res.headers.get("content-type") || "";
     if (/^(video|audio)\//i.test(type) && !/mpegurl/i.test(type) && !/\.m3u8?$/i.test(new URL(res.url).pathname)) return;
     if (Number(res.headers.get("content-length")) > 20e6) return;
@@ -83,12 +106,15 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     const all = parseMaster(text, res.url);
     if (all.length) {
       for (const v of all) variants.set(v.url, all);
+      nameTracks(text, res.url);
       return;
     }
     const { segments: list, map, mapRange } = parseMedia(text, res.url);
+    const track = tracks.get(href) ?? tracks.get(res.url) ?? (tracks.size ? new URL(res.url).pathname : "only");
     const add = (seg) => {
       const id = idOf(seg.url, seg.byteRange);
       if (segments.has(id)) return;
+      seg.part = partName(track, seg.index ?? "map", seg.duration, lastName(seg.url), seg.byteRange, seg.key && [seg.key.method, seg.key.iv]);
       segments.set(id, seg);
       if (!seg.byteRange) return;
       if (!parts.has(seg.url)) parts.set(seg.url, []);
@@ -115,6 +141,54 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
   let peak = 0; // for the diagnostic
   let largest = 1;
 
+  // Without room to keep them, the download goes on, but it can't be continued if it is cut.
+  async function save(id, bytes) {
+    const name = segments.get(id).part;
+    if (!store || store.has(name)) return;
+    await store.put(name, bytes).catch(async (e) => {
+      if (!store) return;
+      console.warn("could not keep the segments", e);
+      const full = store;
+      store = null;
+      await full.clear();
+    });
+  }
+
+  const isKept = (id) => !!store?.has(segments.get(id).part);
+
+  // The bytes of a segment that was downloaded before the cut, or null.
+  async function kept(id) {
+    const { part, key } = segments.get(id);
+    try {
+      const file = await store?.file(part);
+      if (!file) return null;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (key?.method === "AES-128" && !(await opens(id, bytes))) {
+        store?.forget(part);
+        return null;
+      }
+      reused++;
+      return bytes;
+    } catch (e) {
+      stop.signal.throwIfAborted();
+      console.warn("could not read a kept segment", e);
+      store?.forget(part);
+      return null;
+    }
+  }
+
+  // Some servers encrypt with another key on each visit, and then what was kept is useless.
+  function opens(id, bytes) {
+    const seg = segments.get(id);
+    const { uri } = seg.key;
+    if (!checkedKeys.has(uri)) checkedKeys.set(uri, (async () => {
+      const raw = await fetchBytes(uri, { credentials: modes[0], signal: stop.signal });
+      const key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["decrypt"]);
+      return crypto.subtle.decrypt({ name: "AES-CBC", iv: ivFor(seg) }, key, bytes).then(() => true, () => false);
+    })());
+    return checkedKeys.get(uri);
+  }
+
   async function request(id) {
     const { url, byteRange } = segments.get(id);
     const range = byteRange && `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
@@ -138,6 +212,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
       largest = Math.max(largest, bytes.length);
       if (++good % 10 === 0) pace = pace > 0.5 ? pace / 2 : 0;
       if (good % 30 === 0) ceiling = Math.min(LANES, ceiling + 1);
+      await save(id, bytes);
       return bytes;
     } catch (e) {
       note({ error: e.message, ...e.info });
@@ -163,7 +238,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     for (const [playlist, place] of places) {
       for (const id of orders.get(playlist).slice(place + 1, place + 1 + reach)) {
         if (busy >= LANES || ahead.size >= reach * places.size || inFlight >= lanes) return;
-        if (ahead.has(id) || cache.has(id) || failedAhead.has(id)) continue;
+        if (ahead.has(id) || cache.has(id) || failedAhead.has(id) || isKept(id)) continue;
         busy++;
         peak = Math.max(peak, ++inFlight);
         const promise = request(id);
@@ -202,7 +277,8 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     let bytes = cache.get(id);
     if (!bytes) {
       const early = ahead.get(id);
-      bytes = keep(id, !early ? download(id) : failedAhead.has(id) ? early : early.catch(() => download(id)));
+      const fetchNow = () => (!early ? download(id) : failedAhead.has(id) ? early : early.catch(() => download(id)));
+      bytes = keep(id, !early && isKept(id) ? kept(id).then((b) => b ?? download(id)) : fetchNow());
     }
     ahead.delete(id);
     fillAhead();
@@ -327,7 +403,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
         log.push({ at: new Date().toISOString().slice(11, 19), file: href.split("/").pop(), way: "other", range, error: e.message, ...e.info });
         throw e;
       });
-      if (res.ok) await learn(res);
+      if (res.ok) await learn(res, href);
       return res;
     }
     const id = idOf(href, seg.byteRange);
@@ -350,7 +426,7 @@ export function hlsSource({ onRetry, cookies, pageFetch } = {}) {
     options: { ...base, fetchFn },
     stop: () => stop.abort(),
     hurry: () => (hurried = true), // not from the start: choosing the quality reads a little of each one
-    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), lowered: lowered.size, parallel: peak, log }),
+    diagnostic: () => ({ playlists, segments: segments.size, inParts: parts.size, gaps: [...gaps.keys()].map((id) => id.split("/").pop()), lowered: lowered.size, parallel: peak, reused, log }),
     // Parts of the video in seconds, joined when they touch: [{ start, end }]
     missing: () => join(gaps.values()),
     lowered: () => join(lowered.values()), // also with `height`

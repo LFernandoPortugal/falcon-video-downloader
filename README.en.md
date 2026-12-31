@@ -23,6 +23,7 @@ A free, open source Chrome extension that finds the videos on the page you are w
 - Shows the duration and resolution, and groups the qualities of one video in a single row.
 - Downloads HLS and DASH in the quality you choose and joins them into an MP4 inside the browser, without re-encoding, fetching several segments at once. HLS with AES-128 encryption works too.
 - Records live streams (HLS): press **Grabar** (Record), then ■ to stop and save.
+- If an HLS or DASH download is cut, because the server failed or you closed Chrome, press **Continuar** (Continue) and it goes on from where it was.
 - Remembers what you downloaded: it tells you when a video is a repeat and takes you to the file from **Historial** (History).
 - Saves everything in a folder inside Downloads (`Falcon`, or the one you choose in **Ajustes**, Settings), with one subfolder per site if you like.
 - Plays a sound when a download finishes, even if you are in another tab or window. You can turn it off in **Ajustes** (Settings).
@@ -54,6 +55,10 @@ Versions 0.4.0 and earlier do not show the notice. If you have one of those, rep
 2. The icon shows how many videos it found.
 3. Open the window and press **Descargar** (Download). The ⋯ menu has **Guardar como…** (Save as…) and **Copiar enlace** (Copy link).
 
+### Several downloads
+
+The **Descargas** (Downloads) tab of the window lists them all, whatever tab they came from, with their progress and a button to cancel each one. They download one at a time and the rest wait in a queue; in **Ajustes** (Settings) you can raise it to 2 or 3 at once. You can add a video and move on to another page. For some sites, keep a page of the same site open, because the server only gives the video to its own pages. If you close Chrome or reload the extension, the videos waiting in the queue are lost; the one being downloaded stays in the list with the **Continuar** (Continue) button, if it is HLS or DASH.
+
 ### With a right click
 
 Right-click the video, or a link to a video, and choose **Descargar con Falcon** (Download with Falcon). It downloads the best quality, and a notice on the page shows the progress. If there are several videos and it is not clear which one you want, the window opens so you can choose.
@@ -70,7 +75,7 @@ yt-dlp keeps itself up to date: the extension asks it to look for a new version 
 
 ## Permissions and privacy
 
-The extension asks for access to all sites because it looks for videos on any page you open. What it detects stays in your browser: there is no server of ours, and no data about what you watch is sent. The download history is also kept only there; you can empty it or turn it off, and it leaves out incognito windows.
+The extension asks for access to all sites because it looks for videos on any page you open. What it detects stays in your browser: there is no server of ours, and no data about what you watch is sent. The download history is also kept only there; you can empty it or turn it off, and it leaves out incognito windows. What a cut download already has is kept for up to 7 days so it can go on, without cookies, and deleted when it finishes or you cancel or discard it.
 
 Once a day, the extension reads this repository's `manifest.json` on GitHub to check for a new version. It is a normal read of a public file: GitHub sees your IP address, as with any visit.
 
@@ -83,6 +88,8 @@ It is JavaScript with no framework. Only `offscreen.js` is compiled; the steps a
 | `background.js` | Detects videos and coordinates downloads |
 | `page.js` | On the page: which video was right-clicked, and the progress notice |
 | `library.js` | Download history and destination folder |
+| `queue.js`, `downloads.js` | The queue and the Descargas tab |
+| `resume.js` | Remembers cut downloads so they can go on |
 | `sound.js` | Sounds when a download ends |
 | `ytdlp.js` | Keeps the helper's yt-dlp up to date |
 | `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | The extension's window |
@@ -90,6 +97,7 @@ It is JavaScript with no framework. Only `offscreen.js` is compiled; the steps a
 | `src/offscreen.src.js` | Reads the videos and joins HLS into MP4 |
 | `src/dash.js`, `src/live.js` | Downloads DASH and records live streams |
 | `src/net.js` | Retries when the server fails briefly |
+| `src/parts.js` | Keeps the segments already downloaded until the video is complete |
 | `src/gaps.js` | Downloads HLS segments, pausing when the server fails, and finishes even if one is missing |
 | `ayudante/` | Optional Windows helper |
 

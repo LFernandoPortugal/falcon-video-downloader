@@ -13,7 +13,7 @@ const sleep = (ms, signal) =>
     signal?.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });
   });
 
-function attrs(line) {
+export function attrs(line) {
   const out = {};
   for (const m of line.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) out[m[1]] = m[2].replace(/^"|"$/g, "");
   return out;

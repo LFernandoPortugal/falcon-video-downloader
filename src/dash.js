@@ -1,8 +1,9 @@
 // DASH (.mpd) support: reads the manifest, downloads one video and one audio
-// representation into private storage, then joins them into a single MP4 without re-encoding.
+// representation into private storage, where a cut download finds them again, then joins them into a single MP4 without re-encoding.
 
 import { Input, BlobSource, ALL_FORMATS, Output, Mp4OutputFormat, StreamTarget, EncodedPacketSink, EncodedVideoPacketSource, EncodedAudioPacketSource } from "mediabunny";
 import { fetchBytes, fetchRetry } from "./net.js";
+import { lastName, partName } from "./parts.js";
 
 const NS_FREE = (el, name) => [...el.children].filter((c) => c.localName === name);
 const one = (el, name) => (el ? NS_FREE(el, name)[0] || null : null);
@@ -115,31 +116,46 @@ export function parseMpd(xml, manifestUrl) {
   return { live, duration, video, audio, drm };
 }
 
-// Download segments in order into one OPFS file, several at a time.
-async function downloadSegments(segments, writable, signal, onBytes, onRetry) {
+const CHUNK = 8 * 1024 * 1024;
+
+// A track that is one whole file is asked for in ranges, if the server accepts them, so that it can also
+// be continued and doesn't have to fit in memory.
+async function inRanges(url, signal, onRetry) {
+  const res = await fetchRetry(url, { credentials: "include", headers: { Range: "bytes=0-0" }, signal }, { onRetry });
+  const size = res.status === 206 && Number(/\/(\d+)$/.exec(res.headers.get("content-range") || "")?.[1]);
+  res.body?.cancel().catch(() => {});
+  if (!size) return [{ url }];
+  return Array.from({ length: Math.ceil(size / CHUNK) }, (_, i) => ({ url, range: `${i * CHUNK}-${Math.min(size, (i + 1) * CHUNK) - 1}`, size }));
+}
+
+// Downloads the segments that `parts` doesn't have yet, several at a time, and returns one Blob with them
+// in order. It points to the files, so nothing is copied.
+async function downloadSegments(segments, track, parts, signal, onDone, onRetry) {
   const PARALLEL = 6;
-  const pending = new Map();
-  const get = (seg) => {
-    const headers = seg.range ? { Range: `bytes=${seg.range}` } : undefined;
-    return fetchBytes(seg.url, { credentials: "include", headers, signal }, { onRetry });
-  };
+  const names = segments.map((s, i) => partName(track, i, lastName(s.url), s.range, s.size));
+  const failed = new AbortController(); // one that fails stops the rest
+  const all = AbortSignal.any([signal, failed.signal]);
   let next = 0;
-  const launch = () => {
-    while (pending.size < PARALLEL && next < segments.length) {
+  const lane = async () => {
+    while (next < segments.length) {
+      all.throwIfAborted();
       const i = next++;
-      const p = get(segments[i]);
-      p.catch(() => {}); // handled when awaited in order
-      pending.set(i, p);
+      const { url, range } = segments[i];
+      const reused = !!(await parts.file(names[i]));
+      if (!reused) {
+        const headers = range ? { Range: `bytes=${range}` } : undefined;
+        await parts.put(names[i], await fetchBytes(url, { credentials: "include", headers, signal: all }, { onRetry }));
+      }
+      onDone(reused);
     }
   };
-  launch();
-  for (let i = 0; i < segments.length; i++) {
-    const data = await pending.get(i);
-    pending.delete(i);
-    launch();
-    await writable.write(data);
-    onBytes(data.byteLength, i + 1);
+  try {
+    await Promise.all(Array.from({ length: PARALLEL }, lane));
+  } catch (e) {
+    failed.abort(e);
+    throw e;
   }
+  return new Blob(await Promise.all(names.map((n) => parts.file(n))));
 }
 
 // Join a video-only and an audio-only file into one MP4 by copying packets.
@@ -182,7 +198,7 @@ async function mux(files, writable) {
 }
 
 // Full DASH download. `height` picks the video quality (0 = best).
-export async function downloadDash({ url, height, root, jobName, writable, signal, report }) {
+export async function downloadDash({ url, height, parts, writable, signal, report }) {
   const onRetry = () => report({ stage: "retrying" });
   const res = await fetchRetry(url, { credentials: "include", signal }, { onRetry });
   if (!res.ok) throw new Error(`El servidor respondió ${res.status}`);
@@ -191,39 +207,28 @@ export async function downloadDash({ url, height, root, jobName, writable, signa
   if (m.live) throw new Error("Las transmisiones DASH en vivo aún no se pueden grabar.");
   const video = (height && m.video.find((v) => v.height <= height)) || m.video[0];
   const audio = m.audio[0];
-  const parts = [video, audio].filter(Boolean);
-  if (!parts.length) throw new Error("El manifiesto no tiene video ni audio.");
+  const tracks = [video, audio].filter(Boolean);
+  if (!tracks.length) throw new Error("El manifiesto no tiene video ni audio.");
 
-  const lists = parts.map((p) => p.segments());
+  const lists = [];
+  for (const t of tracks) {
+    const list = t.segments();
+    lists.push(list.length === 1 && !list[0].range ? await inRanges(list[0].url, signal, onRetry) : list);
+  }
   const total = lists.reduce((n, l) => n + l.length, 0);
-  let doneSegs = 0, bytes = 0, last = 0;
-  const tmpFiles = [];
-  for (let k = 0; k < parts.length; k++) {
-    const name = `${jobName}-part${k}`;
-    const h = await root.getFileHandle(name, { create: true });
-    const w = await h.createWritable();
-    tmpFiles.push(name);
-    try {
-      await downloadSegments(lists[k], w, signal, (n) => {
-        bytes += n;
-        doneSegs++;
-        if (Date.now() - last > 400) {
-          last = Date.now();
-          report({ percent: Math.floor((95 * doneSegs) / total) });
-        }
-      }, onRetry);
-      await w.close();
-    } catch (e) {
-      await w.abort().catch(() => {});
-      throw e;
-    }
+  let done = 0, last = 0;
+  const files = [];
+  for (let k = 0; k < tracks.length; k++) {
+    const { id, bandwidth, height: h } = tracks[k];
+    const track = [tracks[k] === video ? "video" : "audio", id, bandwidth, h].join();
+    files.push(await downloadSegments(lists[k], track, parts, signal, (reused) => {
+      done++;
+      if (reused || Date.now() - last <= 400) return;
+      last = Date.now();
+      report({ percent: Math.floor((95 * done) / total) });
+    }, onRetry));
   }
   report({ percent: 96, stage: "merging" });
-  const files = await Promise.all(tmpFiles.map(async (n) => (await root.getFileHandle(n)).getFile()));
-  try {
-    await mux(files, writable);
-  } finally {
-    for (const n of tmpFiles) await root.removeEntry(n).catch(() => {});
-  }
+  await mux(files, writable);
   return { height: video?.height || null };
 }
