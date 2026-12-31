@@ -54,6 +54,10 @@ Versions 0.4.0 and earlier do not show the notice. If you have one of those, rep
 2. The icon shows how many videos it found.
 3. Open the window and press **Descargar** (Download). The ⋯ menu has **Guardar como…** (Save as…) and **Copiar enlace** (Copy link).
 
+### Several downloads
+
+The **Descargas** (Downloads) tab of the window lists them all, whatever tab they came from, with their progress and a button to cancel each one. They download one at a time and the rest wait in a queue; in **Ajustes** (Settings) you can raise it to 2 or 3 at once. You can add a video and move on to another page. For some sites, keep a page of the same site open, because the server only gives the video to its own pages. The queue is lost if you close Chrome or reload the extension.
+
 ### With a right click
 
 Right-click the video, or a link to a video, and choose **Descargar con Falcon** (Download with Falcon). It downloads the best quality, and a notice on the page shows the progress. If there are several videos and it is not clear which one you want, the window opens so you can choose.

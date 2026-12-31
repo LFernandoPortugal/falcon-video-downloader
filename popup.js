@@ -1,5 +1,6 @@
 import { fmtDuration, fmtSize, fmtWhen } from "./format.js";
 import { setupViews } from "./views.js";
+import { setupDownloads } from "./downloads.js";
 
 const $ = (s) => document.querySelector(s);
 const listEl = $("#list");
@@ -38,9 +39,11 @@ async function download(item, saveAs) {
   const quality = chosenQuality.get(item.key) ?? item.qualities?.[0]?.index ?? null;
   const res = await send({ type: "download", key: item.key, saveAs, quality });
   if (!res?.ok) return status(res?.error || "No se pudo descargar.", "err");
-  status(res.background ? (item.live ? "Grabando. Pulsa ■ para detener y guardar." : "Descargando y uniendo el video. Puedes cerrar esta ventana.") : "Descarga iniciada. Mírala en la barra de descargas de Chrome.", "ok");
+  status(item.live ? "Grabando. Pulsa ■ para detener y guardar." : res.queued ? QUEUED : "Descargando. Puedes cerrar esta ventana y seguirla en la pestaña Descargas.", "ok");
   refresh(true);
 }
+
+const QUEUED = "En cola: empezará cuando termine la anterior.";
 
 function showProgress(el, text, saved, key) {
   el.hidden = false;
@@ -185,7 +188,7 @@ function renderPage(page, pageUrl) {
   dl.addEventListener("click", async () => {
     const [mode, h] = (select.value || "v:0").split(":");
     const res = await send({ type: "pageDownload", mode: mode === "a" ? "audio" : "video", height: Number(h) });
-    status(res?.ok ? `Descargando con el ayudante en ${["Descargas", helperFolders && res.folder].filter(Boolean).join("/")}.` : res?.error || "Error", res?.ok ? "ok" : "err");
+    status(res?.queued ? QUEUED : res?.ok ? `Descargando con el ayudante en ${["Descargas", helperFolders && res.folder].filter(Boolean).join("/")}.` : res?.error || "Error", res?.ok ? "ok" : "err");
     refresh(true);
   });
   row.append(select, dl);
@@ -261,19 +264,17 @@ function render(items) {
     if (busy) {
       dl.disabled = true;
       select.disabled = true;
-      if (item.kind !== "direct") {
-        const cancel = row.querySelector(".cancel");
-        cancel.hidden = false;
-        if (item.live) {
-          cancel.textContent = "■";
-          cancel.title = "Detener y guardar la grabación";
-        }
-        cancel.addEventListener("click", async () => {
-          await send({ type: "cancel", key: item.key });
-          status(item.live ? "Guardando lo grabado…" : "Descarga cancelada.");
-          refresh(true);
-        });
+      const cancel = row.querySelector(".cancel");
+      cancel.hidden = false;
+      if (item.live) {
+        cancel.textContent = "■";
+        cancel.title = "Detener y guardar la grabación";
       }
+      cancel.addEventListener("click", async () => {
+        await send({ type: "cancel", key: item.key });
+        status(item.live ? "Guardando lo grabado…" : "Descarga cancelada.");
+        refresh(true);
+      });
     }
     dl.addEventListener("click", () => download(item, false));
 
@@ -293,6 +294,7 @@ function render(items) {
 let lastSig = null;
 async function refresh(force) {
   const res = await send({ type: "list" });
+  downloads.update(res?.downloads || []);
   const items = res?.items || [];
   const p = res?.page;
   const sig = JSON.stringify([
@@ -310,6 +312,7 @@ async function refresh(force) {
 }
 
 setupViews(send);
+const downloads = setupDownloads(send, () => refresh(), showProgress);
 
 $("#clear").addEventListener("click", async () => {
   await send({ type: "clear" });

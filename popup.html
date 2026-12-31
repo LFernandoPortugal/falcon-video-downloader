@@ -17,6 +17,7 @@
   </div>
   <nav>
     <button data-view="videos" class="on">Videos</button>
+    <button data-view="downloads">Descargas<span id="downloads-count"></span></button>
     <button data-view="history">Historial</button>
     <button data-view="settings">Ajustes</button>
   </nav>
@@ -36,6 +37,14 @@
   <footer id="status"></footer>
   <div id="helper"></div>
   </div>
+  <div id="view-downloads" hidden>
+    <div class="tools">
+      <span id="downloads-status" class="note" role="status"></span>
+      <button id="downloads-clear" class="ghost">Quitar terminadas</button>
+    </div>
+    <div id="downloads-list"></div>
+    <p id="downloads-none" class="none">Aquí verás todas las descargas, de cualquier pestaña.</p>
+  </div>
   <div id="view-history" hidden>
     <div class="tools">
       <input id="history-search" type="search" placeholder="Buscar por título o sitio" aria-label="Buscar en el historial" />
@@ -51,6 +60,11 @@
     <p class="note">Se guardará en: <span id="destination"></span></p>
     <label class="check"><input id="keep-history" type="checkbox" /> Guardar el historial de descargas</label>
     <p class="note">El historial se queda en este navegador. En ventanas de incógnito no se guarda.</p>
+    <div class="line">
+      <label for="parallel">Descargas a la vez</label>
+      <select id="parallel"><option>1</option><option>2</option><option>3</option></select>
+    </div>
+    <p class="note">Las demás esperan en la cola. Las grabaciones en vivo empiezan siempre al momento.</p>
     <div class="line">
       <label class="check"><input id="sound" type="checkbox" /> Sonar cuando termine una descarga</label>
       <button id="try-sound" type="button" class="link">Probar</button>

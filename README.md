@@ -52,6 +52,10 @@ Si tienes la 0.4.0 o una anterior, que todavía no avisan, reemplaza los archivo
 2. El icono muestra cuántos videos encontró.
 3. Abre la ventana y pulsa **Descargar**. El menú ⋯ tiene **Guardar como…** y **Copiar enlace**.
 
+### Varias descargas
+
+La pestaña **Descargas** de la ventana reúne todas, vengan de la pestaña que vengan, con su avance y un botón para cancelar cada una. Se descargan de una en una y las demás esperan en la cola; en **Ajustes** puedes subirlo a 2 o 3 a la vez. Puedes añadir un video y pasar a otra página. En algunos sitios conviene dejar abierta alguna página del mismo sitio, porque el servidor solo entrega el video a sus propias páginas. La cola se pierde si cierras Chrome o recargas la extensión.
+
 ### Con clic derecho
 
 Haz clic derecho sobre el video, o sobre un enlace a un video, y elige **Descargar con Falcon**. Baja en la mejor calidad y un aviso en la página muestra el avance. Si hay varios videos y no está claro cuál es, se abre la ventana para que elijas.

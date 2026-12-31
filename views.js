@@ -6,7 +6,7 @@ import { playSound } from "./sound.js";
 
 const $ = (s) => document.querySelector(s);
 const PAGE_SIZE = 100;
-const TITLES = { videos: "Videos en esta página", history: "Historial de descargas", settings: "Ajustes" };
+const TITLES = { videos: "Videos en esta página", downloads: "Todas las descargas", history: "Historial de descargas", settings: "Ajustes" };
 
 export function setupViews(send) {
   let entries = [];
@@ -144,6 +144,7 @@ export function setupViews(send) {
     $("#by-site").checked = s.bySite;
     $("#keep-history").checked = s.keepHistory;
     $("#sound").checked = s.sound;
+    $("#parallel").value = s.parallel;
     showDestination();
   }
   const loadSettings = async () => fill(await send({ type: "settings" }));
@@ -152,7 +153,7 @@ export function setupViews(send) {
   $("#view-settings").addEventListener("input", showDestination);
   $("#view-settings").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const settings = { folder: $("#folder").value, bySite: $("#by-site").checked, keepHistory: $("#keep-history").checked, sound: $("#sound").checked };
+    const settings = { folder: $("#folder").value, bySite: $("#by-site").checked, keepHistory: $("#keep-history").checked, sound: $("#sound").checked, parallel: Number($("#parallel").value) };
     fill(await send({ type: "saveSettings", settings }));
     $("#settings-status").textContent = "Guardado ✓";
   });
