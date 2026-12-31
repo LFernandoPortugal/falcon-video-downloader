@@ -66,3 +66,11 @@ input[type="search"], input[type="text"] { flex: 1; width: 100%; background: var
 #view-settings > label:first-child { display: block; margin-bottom: 4px; font-weight: 600; }
 .check { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
 .line { display: flex; align-items: baseline; justify-content: space-between; }
+#downloads-count:not(:empty) { margin-left: 5px; padding: 0 5px; border-radius: 8px; background: var(--accent2); color: #fff; font-size: 11px; }
+#downloads-list { max-height: 400px; overflow-y: auto; padding: 6px; }
+#downloads-list:empty { padding: 0; }
+#downloads-list .actions button { padding: 4px 6px; font-size: 12px; }
+#downloads-status { flex: 1; margin: 0; align-self: center; }
+.bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.bar > div { height: 100%; width: 0; background: var(--ok); transition: width .3s; }
+.progress.waiting { color: var(--dim); }

@@ -3,7 +3,7 @@
 
 const MAX_ENTRIES = 1000;
 const PENDING_MAX_MS = 7 * 24 * 60 * 60 * 1000;
-export const DEFAULT_SETTINGS = { folder: "Falcon", bySite: false, keepHistory: true, sound: true };
+export const DEFAULT_SETTINGS = { folder: "Falcon", bySite: false, keepHistory: true, sound: true, parallel: 1 };
 
 // Changes run one after another, so two downloads that finish together don't overwrite each other.
 let queue = Promise.resolve();
@@ -51,6 +51,7 @@ export function saveSettings(patch) {
   return inOrder(async () => {
     const next = { ...(await getSettings()), ...patch };
     next.folder = cleanFolder(next.folder);
+    next.parallel = Math.min(3, Math.max(1, Math.floor(next.parallel) || 1));
     await chrome.storage.local.set({ settings: next });
     return next;
   });

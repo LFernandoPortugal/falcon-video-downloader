@@ -53,6 +53,10 @@ Si tienes la 0.4.0 o una anterior, que todavía no avisan, reemplaza los archivo
 2. El icono muestra cuántos videos encontró.
 3. Abre la ventana y pulsa **Descargar**. El menú ⋯ tiene **Guardar como…** y **Copiar enlace**.
 
+### Varias descargas
+
+La pestaña **Descargas** de la ventana reúne todas, vengan de la pestaña que vengan, con su avance y un botón para cancelar cada una. Se descargan de una en una y las demás esperan en la cola; en **Ajustes** puedes subirlo a 2 o 3 a la vez. Puedes añadir un video y pasar a otra página. En algunos sitios conviene dejar abierta alguna página del mismo sitio, porque el servidor solo entrega el video a sus propias páginas. Si cierras Chrome o recargas la extensión, los videos que esperaban en la cola se pierden; el que se estaba bajando queda en la lista con el botón **Continuar**, si es HLS o DASH.
+
 ### Con clic derecho
 
 Haz clic derecho sobre el video, o sobre un enlace a un video, y elige **Descargar con Falcon**. Baja en la mejor calidad y un aviso en la página muestra el avance. Si hay varios videos y no está claro cuál es, se abre la ventana para que elijas.
@@ -82,6 +86,7 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | `background.js` | Detecta los videos y coordina las descargas |
 | `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
 | `library.js` | Historial y carpeta de destino |
+| `queue.js`, `downloads.js` | La cola y la pestaña Descargas |
 | `resume.js` | Recuerda las descargas cortadas para poder continuarlas |
 | `sound.js` | Sonidos al terminar una descarga |
 | `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
