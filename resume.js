@@ -54,5 +54,5 @@ export function isSame(record, item) {
 export function qualityIn(item, q) {
   if (!q) return null;
   const same = (item.qualities || []).filter((x) => x.height === q.height);
-  return same.find((x) => x.bitrate === q.bitrate) || same.find((x) => x.index === q.index) || null;
+  return same.find((x) => x.bitrate === q.bitrate) || same.find((x) => (!x.bitrate || !q.bitrate) && x.index === q.index) || null;
 }
