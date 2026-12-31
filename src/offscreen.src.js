@@ -9,6 +9,7 @@ import { parseMpd, downloadDash } from "./dash.js";
 import { parseMaster, recordLive } from "./live.js";
 import { fetchRetry, retryingSource } from "./net.js";
 import { hlsSource } from "./gaps.js";
+import { openParts, removeEntry, removeParts, sweep } from "./parts.js";
 
 const blobUrls = new Map(); // jobId -> blob url
 const running = new Map(); // jobId -> { cancel() }
@@ -122,7 +123,7 @@ async function probe({ url, kind, cookies }) {
 async function openJobFile(jobId) {
   const root = await navigator.storage.getDirectory();
   const handle = await root.getFileHandle(`job-${jobId}`, { create: true });
-  return { root, handle, writable: await handle.createWritable() };
+  return { handle, writable: await handle.createWritable() };
 }
 
 async function finishJobFile(jobId, handle, mime) {
@@ -140,7 +141,7 @@ function report(jobId, data) {
 const reportRetry = (jobId) => report(jobId, { stage: "retrying" });
 
 async function fetchToFile({ jobId, url, mime }) {
-  const { root, handle, writable } = await openJobFile(jobId);
+  const { handle, writable } = await openJobFile(jobId);
   const abort = new AbortController();
   running.set(jobId, { cancel: () => abort.abort() });
   try {
@@ -163,7 +164,7 @@ async function fetchToFile({ jobId, url, mime }) {
     await writable.close();
   } catch (e) {
     await writable.abort().catch(() => {});
-    await root.removeEntry(`job-${jobId}`).catch(() => {});
+    await removeEntry(`job-${jobId}`);
     throw abort.signal.aborted ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
@@ -181,12 +182,22 @@ async function pageFetch(jobId, url, range, signal) {
   throw Object.assign(new Error(`${r?.status ? `El servidor respondió ${r.status}` : "No se pudo pedir desde la página"} en ${name}. Prueba de nuevo en unos minutos.`), { final: true });
 }
 
-async function downloadHls({ jobId, url, quality, cookies }) {
-  const { root, handle, writable } = await openJobFile(jobId);
+// When a download goes on after a cut, its address may no longer be valid.
+async function checkAddress(url, signal) {
+  const res = await fetchRetry(url, { credentials: "include", signal });
+  res.body?.cancel().catch(() => {});
+  if (res.status >= 400) throw new Error(`El enlace del video ya venció (${res.status}). Abre la página del video, reprodúcelo y pulsa Continuar.`);
+}
+
+// `keep`: what was downloaded stays if it fails, to go on later. A cancelled download leaves nothing.
+async function downloadHls({ jobId, url, quality, cookies, keep, resumed }) {
+  const parts = keep ? await openParts(jobId) : null;
+  const { handle, writable } = await openJobFile(jobId);
   let percent = 0;
   const source = hlsSource({
     onRetry: () => report(jobId, { stage: "retrying", percent }),
     cookies,
+    parts,
     pageFetch: (u, range, signal) => pageFetch(jobId, u, range, signal),
   });
   diagnostics.set(jobId, source.diagnostic);
@@ -204,6 +215,7 @@ async function downloadHls({ jobId, url, quality, cookies }) {
     },
   });
   try {
+    if (resumed) await checkAddress(url);
     const videos = await input.getVideoTracks();
     const chosen = videos[quality] ?? (await input.getPrimaryVideoTrack());
     const audio = chosen ? await chosen.getPrimaryPairableAudioTrack() : await input.getPrimaryAudioTrack();
@@ -232,7 +244,8 @@ async function downloadHls({ jobId, url, quality, cookies }) {
     await conversion.execute();
   } catch (e) {
     await writable.abort().catch(() => {});
-    await root.removeEntry(`job-${jobId}`).catch(() => {});
+    await removeEntry(`job-${jobId}`);
+    if (cancelled) await removeParts(jobId);
     throw cancelled ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
@@ -242,18 +255,18 @@ async function downloadHls({ jobId, url, quality, cookies }) {
   return { ...(await finishJobFile(jobId, handle, "video/mp4")), missing: source.missing(), lowered: source.lowered() };
 }
 
-// Runs a job that writes into its OPFS file; on failure removes every file of the job.
+// Runs a job that writes into its OPFS file; on failure removes it.
 async function runJob(jobId, mime, work) {
-  const { root, handle, writable } = await openJobFile(jobId);
+  const { handle, writable } = await openJobFile(jobId);
   const abort = new AbortController();
   running.set(jobId, { cancel: () => abort.abort(), abort });
   let extra;
   try {
-    extra = await work({ root, jobName: `job-${jobId}`, writable, signal: abort.signal, report: (d) => report(jobId, d) });
+    extra = await work({ writable, signal: abort.signal, report: (d) => report(jobId, d) });
     if (!writable.locked) await writable.close(); // a StreamTarget closes it itself
   } catch (e) {
     if (!writable.locked) await writable.abort().catch(() => {});
-    for await (const name of root.keys()) if (name.startsWith(`job-${jobId}`)) await root.removeEntry(name).catch(() => {});
+    await removeEntry(`job-${jobId}`);
     throw abort.signal.aborted ? new Error("Cancelado") : e;
   } finally {
     running.delete(jobId);
@@ -261,8 +274,24 @@ async function runJob(jobId, mime, work) {
   return { ...(await finishJobFile(jobId, handle, mime(extra))), ...extra };
 }
 
-function downloadDashJob({ jobId, url, height }) {
-  return runJob(jobId, () => "video/mp4", (ctx) => downloadDash({ url, height, ...ctx }));
+function downloadDashJob({ jobId, url, height, keep, resumed }) {
+  return runJob(jobId, () => "video/mp4", async (ctx) => {
+    try {
+      if (resumed) await checkAddress(url, ctx.signal);
+      return await downloadDash({ url, height, parts: await openParts(jobId), ...ctx });
+    } catch (e) {
+      if (!keep || ctx.signal.aborted) await removeParts(jobId);
+      throw e;
+    }
+  });
+}
+
+// A video that was complete but not saved yet.
+async function joined({ jobId }) {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle(`job-${jobId}`);
+  if (!(await handle.getFile()).size) throw new Error("vacío");
+  return finishJobFile(jobId, handle, "video/mp4");
 }
 
 // Stopping a recording is not an error: the file recorded so far is kept.
@@ -278,13 +307,15 @@ function recordLiveJob({ jobId, url, height }) {
   });
 }
 
-async function cleanup({ jobId }) {
+// `keepFile`: it could not be saved, and will be tried again.
+async function cleanup({ jobId, keepFile }) {
   stopBeat(jobId);
   const u = blobUrls.get(jobId);
   if (u) URL.revokeObjectURL(u);
   blobUrls.delete(jobId);
-  const root = await navigator.storage.getDirectory();
-  await root.removeEntry(`job-${jobId}`).catch(() => {});
+  if (keepFile) return { ok: true };
+  await removeParts(jobId);
+  await removeEntry(`job-${jobId}`);
   return { ok: true };
 }
 
@@ -292,12 +323,6 @@ async function cancel({ jobId }) {
   await running.get(jobId)?.cancel();
   return { ok: true };
 }
-
-// Remove leftovers from jobs interrupted by a browser restart.
-(async () => {
-  const root = await navigator.storage.getDirectory();
-  for await (const name of root.keys()) if (name.startsWith("job-")) await root.removeEntry(name).catch(() => {});
-})();
 
 // Chrome stops an idle service worker. A message every 20 s keeps it awake while there is work;
 // if it stops anyway, the job goes on and the worker finds it again when it starts.
@@ -315,7 +340,7 @@ function explain(e) {
   return String(e?.message || e || "error desconocido"); // the service worker looks for the exact word "Cancelado"
 }
 
-const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status, diagnostic: async ({ jobId }) => ({ job: diagnostics.get(jobId)?.() ?? null }) };
+const handlers = { probe, fetch: fetchToFile, hls: downloadHls, dash: downloadDashJob, live: recordLiveJob, cleanup, cancel, status, joined, dropParts: async ({ jobId }) => removeParts(jobId), sweep: async ({ keep }) => sweep(keep), diagnostic: async ({ jobId }) => ({ job: diagnostics.get(jobId)?.() ?? null }) };
 
 // Chrome may stop the service worker at any moment, so a job doesn't depend on it: the result is
 // sent as a message, which starts the worker again, and repeated until the worker takes it.

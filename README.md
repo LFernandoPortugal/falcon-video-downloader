@@ -21,6 +21,7 @@ Extensión de Chrome, libre y de código abierto, que detecta los videos de la p
 - Muestra la duración y la resolución, y une las calidades de un mismo video en una fila.
 - Descarga HLS y DASH en la calidad que elijas y los une en un MP4 dentro del navegador, sin recodificar, con varios fragmentos a la vez. También HLS con cifrado AES-128.
 - Graba transmisiones en vivo (HLS): pulsa **Grabar** y luego ■ para detener y guardar.
+- Si una descarga HLS o DASH se corta, porque falló el servidor o cerraste Chrome, pulsa **Continuar** y sigue desde donde quedó.
 - Recuerda lo que ya bajaste: te avisa si un video se repite y te lleva al archivo desde **Historial**.
 - Guarda todo en una carpeta dentro de Descargas (`Falcon`, o la que elijas en **Ajustes**), con una subcarpeta por sitio si quieres.
 - Suena cuando termina una descarga, aunque estés en otra pestaña o ventana. Puedes quitarlo en **Ajustes**.
@@ -68,7 +69,7 @@ yt-dlp se mantiene al día solo: la extensión le pide que busque una versión n
 
 ## Permisos y privacidad
 
-La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos sobre lo que ves. El historial de descargas también se guarda solo ahí; puedes vaciarlo o desactivarlo, y no incluye las ventanas de incógnito.
+La extensión pide acceso a todos los sitios porque busca videos en cualquier página que abras. Lo que detecta se queda en tu navegador: no hay servidor propio ni se envían datos sobre lo que ves. El historial de descargas también se guarda solo ahí; puedes vaciarlo o desactivarlo, y no incluye las ventanas de incógnito. Lo ya bajado de una descarga cortada se guarda hasta 7 días para poder continuarla, sin cookies, y se borra al terminar, cancelar o descartar.
 
 Una vez al día, la extensión lee el `manifest.json` de este repositorio en GitHub para saber si hay una versión nueva. Es una lectura normal de un archivo público: GitHub ve tu dirección IP, como en cualquier visita.
 
@@ -81,6 +82,7 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | `background.js` | Detecta los videos y coordina las descargas |
 | `page.js` | En la página: qué video recibió el clic derecho y el aviso de avance |
 | `library.js` | Historial y carpeta de destino |
+| `resume.js` | Recuerda las descargas cortadas para poder continuarlas |
 | `sound.js` | Sonidos al terminar una descarga |
 | `ytdlp.js` | Mantiene al día el yt-dlp del ayudante |
 | `popup.html`, `popup.js`, `views.js`, `format.js`, `popup.css` | Ventana de la extensión |
@@ -88,6 +90,7 @@ Es JavaScript sin framework. Solo `offscreen.js` se compila; los pasos están en
 | `src/offscreen.src.js` | Lee los videos y une HLS en MP4 |
 | `src/dash.js`, `src/live.js` | Descarga DASH y graba transmisiones en vivo |
 | `src/net.js` | Reintenta cuando el servidor falla un momento |
+| `src/parts.js` | Guarda los fragmentos ya bajados hasta que el video está completo |
 | `src/gaps.js` | Baja los fragmentos HLS, varios a la vez, con pausas si el servidor falla, y termina aunque falte alguno |
 | `ayudante/` | Ayudante opcional para Windows |
 

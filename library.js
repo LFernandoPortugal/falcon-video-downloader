@@ -84,7 +84,7 @@ export function pageId(url) {
 export const getHistory = () => read("history", []);
 
 // A file opened from a link has no "#size" in its key, because its size was not known.
-const sameKey = (a, b) => a === b || a.replace(/#\d+$/, "") === b || a === b.replace(/#\d+$/, "");
+export const sameKey = (a, b) => a === b || a.replace(/#\d+$/, "") === b || a === b.replace(/#\d+$/, "");
 
 // The latest download of this video. Media links often change on every visit,
 // so the same page with exactly the same duration also counts.

@@ -35,7 +35,7 @@ function send(msg) {
 
 async function download(item, saveAs) {
   status("Iniciando descarga…");
-  const quality = chosenQuality.get(item.key) ?? item.qualities?.[0]?.index ?? null;
+  const quality = chosenQuality.get(item.key) ?? item.cut?.quality ?? item.qualities?.[0]?.index ?? null;
   const res = await send({ type: "download", key: item.key, saveAs, quality });
   if (!res?.ok) return status(res?.error || "No se pudo descargar.", "err");
   status(res.background ? (item.live ? "Grabando. Pulsa ■ para detener y guardar." : "Descargando y uniendo el video. Puedes cerrar esta ventana.") : "Descarga iniciada. Mírala en la barra de descargas de Chrome.", "ok");
@@ -85,6 +85,23 @@ function repeatNote(repeat) {
     if (res?.missing) status("El archivo se movió o se borró.", "err");
   });
   el.append(a);
+  return el;
+}
+
+// "It was cut" note. The button of the row goes on with it.
+function cutNote(cut) {
+  const el = document.createElement("div");
+  el.className = "repeat";
+  el.append(cut.percent >= 100 ? "Ya está completo, solo falta guardarlo. " : cut.percent ? `Se cortó en ${cut.percent}%${cut.height ? ` (${cut.height}p)` : ""}. Puedes continuar desde ahí. ` : "Se cortó al empezar. ");
+  const b = document.createElement("button");
+  b.className = "link";
+  b.textContent = "Descartar";
+  b.title = "Borra lo descargado para liberar espacio";
+  b.addEventListener("click", async () => {
+    await send({ type: "discardCut", id: cut.id });
+    refresh(true);
+  });
+  el.append(b);
   return el;
 }
 
@@ -247,12 +264,20 @@ function render(items) {
     if (item.kind !== "direct" && item.qualities?.length > 1) {
       select.hidden = false;
       for (const q of item.qualities) select.add(new Option(qualityLabel(q, item.qualities), q.index));
-      if (chosenQuality.has(item.key)) select.value = chosenQuality.get(item.key);
-      select.addEventListener("change", () => chosenQuality.set(item.key, Number(select.value)));
+      const picked = chosenQuality.get(item.key) ?? item.cut?.quality;
+      if (picked != null) select.value = picked;
+      select.addEventListener("change", () => {
+        chosenQuality.set(item.key, Number(select.value));
+        refresh(true);
+      });
     }
 
     const busy = isBusy(item.progress);
-    if (item.repeat && supported) {
+    const goesOn = item.cut && [undefined, null, item.cut.quality].includes(chosenQuality.get(item.key));
+    if (item.cut) {
+      if (goesOn) dl.textContent = "Continuar";
+      row.querySelector(".info").append(cutNote(item.cut));
+    } else if (item.repeat && supported) {
       dl.textContent = "Otra vez";
       dl.title = "Descargar otra vez";
       if (!busy && !item.saved) row.querySelector(".info").append(repeatNote(item.repeat));
@@ -296,7 +321,7 @@ async function refresh(force) {
   const items = res?.items || [];
   const p = res?.page;
   const sig = JSON.stringify([
-    items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved, i.repeat]),
+    items.map((i) => [i.key, i.size, i.title, i.progress, i.probed, i.duration, i.saved, i.repeat, i.cut]),
     res?.helper?.ok, res?.helper?.folders, res?.helper?.ytdlp, res?.helper?.updating, res?.update, res?.pageUrl,
     p && [p.state, p.progress, p.saved, p.url, p.repeat],
   ]);

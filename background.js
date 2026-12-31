@@ -3,6 +3,7 @@
 
 import { UPDATE_HOST, availableUpdate, checkForUpdate, dismissUpdate } from "./update.js";
 import * as library from "./library.js";
+import * as cuts from "./resume.js";
 import { fmtWhen } from "./format.js";
 import { isUpdatingYtdlp, updateYtdlp, ytdlpState } from "./ytdlp.js";
 
@@ -43,6 +44,7 @@ const restored = restoreState();
 
 async function restoreState() {
   try {
+    await cuts.loaded;
     const { media = {}, finals = {}, work = {} } = await chrome.storage.session.get(["media", "finals", "work"]);
     savedFinals = JSON.stringify(finals);
     for (const [key, text] of Object.entries(finals)) if (!progress.has(key)) setProgress(key, text);
@@ -55,7 +57,7 @@ async function restoreState() {
         running.set(jobId, job);
         if (!progress.has(job.item.key)) setProgress(job.item.key, "Descargando…", jobId);
       } else {
-        setProgress(job.item.key, `Error: Chrome cerró la extensión a mitad de la descarga. Prueba de nuevo. ${VERSION}`);
+        setProgress(job.item.key, `Error: Chrome cerró la extensión a mitad de la descarga. ${cuts.get(jobId) ? "Pulsa Continuar." : "Prueba de nuevo."} ${VERSION}`);
       }
     }
     for (const job of jobs.values()) if (job.mode === "blob" && !progress.has(job.item.key)) setProgress(job.item.key, "Guardando…", job.jobId);
@@ -332,6 +334,12 @@ let offscreenReady = null;
 function ensureOffscreen() {
   offscreenReady ??= chrome.offscreen
     .createDocument({ url: "offscreen.html", reasons: ["BLOBS"], justification: "Leer y unir videos descargados." })
+    .then(async () => {
+      // The first thing it does: delete the files of downloads that won't continue.
+      await cuts.loaded;
+      const keep = [...cuts.all().map((c) => c.id), ...running.keys(), ...[...jobs.values()].map((j) => j.jobId)].filter(Boolean);
+      await chrome.runtime.sendMessage({ target: "offscreen", type: "sweep", keep });
+    })
     .catch((e) => {
       if (!/single offscreen/i.test(String(e.message))) {
         offscreenReady = null;
@@ -359,7 +367,7 @@ async function addHeaderRules(item, general) {
   if (item.shared) {
     const drop = (list, header) => list.some((h) => h.header === header) || list.push({ header, operation: "remove" });
     for (const list of [shared, own]) for (const h of ["origin", "sec-fetch-storage-access"]) drop(list, h);
-    drop(own, "cookie");
+    if (!item.browserCookies) drop(own, "cookie");
   }
   if (!own.length) return [];
   const action = (requestHeaders) => ({ action: { type: "modifyHeaders", requestHeaders } });
@@ -533,24 +541,66 @@ async function downloadDirect(item, saveAs) {
 const waiters = new Map(); // jobId -> { resolve, reject }
 
 async function downloadInOffscreen(item, saveAs, quality) {
-  const jobId = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   const q = item.qualities?.find((x) => x.index === quality) || item.qualities?.[0] || null;
+  const cut = cutOf(item, q); // goes on from what it has
+  const jobId = cut?.id ?? `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  const byParts = !item.live && item.kind !== "direct";
   setProgress(item.key, "Preparando…", jobId);
   const ruleIds = await addHeaderRules(item, true);
   running.set(jobId, { item, saveAs, q, ruleIds });
   await saveWork();
+  if (byParts) await cuts.start(jobId, { item, q, saveAs });
+  const more = { keep: !!cuts.get(jobId), resumed: !!cut };
+  const cookies = !!item.own?.cookie || !!item.browserCookies;
   const end = new Promise((resolve, reject) => waiters.set(jobId, { resolve, reject }));
   try {
     let r;
+    if (cut?.joined) {
+      // It was complete, only saving it failed.
+      const file = await offscreen({ type: "joined", jobId });
+      if (file?.ok) {
+        finishJob(jobId, { ...cut.joined, ...file });
+        return end;
+      }
+      await cuts.update(jobId, { joined: null, percent: 0 });
+    }
     if (item.live) r = await offscreen({ type: "live", jobId, url: item.url, height: q?.height || 0 });
-    else if (item.kind === "dash") r = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0 });
-    else if (item.kind === "hls") r = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null, cookies: !!item.own?.cookie });
+    else if (item.kind === "dash") r = await offscreen({ type: "dash", jobId, url: item.url, height: q?.height || 0, ...more });
+    else if (item.kind === "hls") r = await offscreen({ type: "hls", jobId, url: item.url, quality: q?.index ?? null, cookies, ...more });
     else r = await offscreen({ type: "fetch", jobId, url: item.url, mime: item.mime.split(";")[0] });
     if (!r?.ok) throw new Error(r?.error || "no se pudo empezar");
   } catch (e) {
     finishJob(jobId, { ok: false, error: String(e.message || e) });
   }
   return end;
+}
+
+// ---------- Downloads that were cut ----------
+
+const isActive = (jobId) => running.has(jobId) || [...jobs.values()].some((j) => j.jobId === jobId);
+
+// The latest one of this video that is not being downloaded; with `q`, only in that quality.
+function cutOf(item, q) {
+  const same = cuts.all().filter((c) => !isActive(c.id) && cuts.isSame(c, item) && (!q || !c.q || cuts.qualityIn({ qualities: [q] }, c.q)));
+  return same.sort((a, b) => b.time - a.time)[0] || null;
+}
+
+async function discardCut(id) {
+  const cut = cuts.get(id);
+  if (!cut || isActive(id)) return;
+  if (progress.get(cut.item.key)?.text.startsWith("Error")) setProgress(cut.item.key, null);
+  await cuts.remove(id);
+  await offscreen({ type: "cleanup", jobId: id }).catch(() => {});
+}
+
+// Goes on with a cut download. If its video is in some open tab, uses that address, which is newer.
+function resumeCut(id) {
+  const cut = cuts.get(id);
+  if (!cut || isActive(id)) return false;
+  const seen = [...tabs.values()].flatMap((list) => [...list.values()]).filter((i) => cuts.isSame(cut, i) && (!cut.q || cuts.qualityIn(i, cut.q)));
+  const item = seen.sort((a, b) => b.time - a.time)[0] || cut.item;
+  downloadStream(item, cut.saveAs, cuts.qualityIn(item, cut.q)?.index ?? null);
+  return true;
 }
 
 async function finishJob(jobId, res) {
@@ -575,21 +625,26 @@ async function finishJob(jobId, res) {
 async function saveJob(jobId, { item, saveAs, q }, res) {
   if (!res?.ok) {
     if (res?.error === "Cancelado") {
+      await cuts.remove(jobId);
       if (progress.get(item.key)?.jobId === jobId) setProgress(item.key, null); // not a newer download of the same video
       return null;
     }
+    await cuts.update(jobId, { error: res?.error || "no se pudo descargar" });
     setProgress(item.key, `Error: ${res?.error || "no se pudo descargar"} ${VERSION}`);
     throw new Error(res?.error || "No se pudo descargar.");
   }
   setProgress(item.key, "Guardando…", jobId);
+  const { height, missing, lowered } = res;
+  await cuts.update(jobId, { percent: 100, joined: { height, missing, lowered } });
+  offscreen({ type: "dropParts", jobId }).catch(() => {}); // the joined file has everything
   let filename = buildFilename(item, item.kind !== "direct" ? (res.height ? { height: res.height } : q) : null);
   if (res.ext) filename = filename.replace(/\.[^.]+$/, `.${res.ext}`);
   let id;
   try {
     id = await startDownload({ url: res.blobUrl, filename, saveAs: !!saveAs, conflictAction: "uniquify" }, item, res.height || q?.height || item.height);
   } catch (e) {
-    offscreen({ type: "cleanup", jobId }).catch(() => {});
     const cancelled = /cancel/i.test(String(e.message)); // closed the "save as" window
+    await letGo(jobId, cancelled ? null : String(e.message || e));
     setProgress(item.key, cancelled ? null : `Error: no se pudo guardar el archivo (${e.message || e}).`);
     if (cancelled) return null;
     throw e;
@@ -597,6 +652,13 @@ async function saveJob(jobId, { item, saveAs, q }, res) {
   jobs.set(id, { item, saveAs, mode: "blob", jobId, missing: res.missing, lowered: res.lowered });
   await saveWork();
   return id;
+}
+
+// The file was saved, or could not be: with an `error` it is kept, to try to save it again.
+async function letGo(jobId, error) {
+  if (error) await cuts.update(jobId, { error });
+  else await cuts.remove(jobId);
+  offscreen({ type: "cleanup", jobId, keepFile: !!cuts.get(jobId) }).catch(() => {});
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
@@ -615,11 +677,14 @@ function showJobProgress(msg) {
   const key = job.item.key;
   const mb = (n) => (n / 1048576).toFixed(1);
   let text;
+  const before = cuts.get(msg.jobId)?.percent || 0;
+  if (msg.percent > before) cuts.update(msg.jobId, { percent: msg.percent });
   if (msg.recorded != null) {
     const t = msg.recorded, mm = Math.floor(t / 60), ss = String(t % 60).padStart(2, "0");
     text = `Grabando… ${mm}:${ss} · ${mb(msg.bytes || 0)} MB`;
   } else if (msg.stage === "merging") text = "Uniendo audio y video…";
   else if (msg.stage === "retrying") text = `El servidor falló, reintentando…${msg.percent ? ` (va en ${msg.percent}%)` : ""}`;
+  else if (msg.percent < before) text = `Retomando lo ya descargado… ${msg.percent}%`;
   else if (msg.percent != null) text = `Descargando ${msg.percent}%`;
   else if (msg.total) text = `Descargando ${Math.floor((100 * msg.done) / msg.total)}%`;
   else text = `Descargando ${mb(msg.done)} MB`;
@@ -654,7 +719,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
     const text = state === "complete" ? doneText(job) : saveError(delta.error?.current);
     setProgress(job.item.key, text);
     announce(text);
-    offscreen({ type: "cleanup", jobId: job.jobId }).catch(() => {});
+    await letGo(job.jobId, text?.startsWith("Error") ? text.replace(/^Error: /, "") : null);
     return;
   }
   const error = delta.error?.current || "";
@@ -700,7 +765,7 @@ async function downloadStream(item, saveAs, quality) {
 
 // The browser could not download it: the last try, or the end.
 async function helperFallback(item, q) {
-  if ((item.kind === "dash" || item.live) && (await checkHelper()).ok) {
+  if ((item.kind === "dash" || item.live) && !/ya venció/.test(progress.get(item.key)?.text) && (await checkHelper()).ok) {
     await helperDownload(item.key, {
       url: item.url,
       headers: helperHeaders(item),
@@ -708,6 +773,11 @@ async function helperFallback(item, q) {
       live: !!item.live,
       filename: safeName(item.title || "video") + (q?.height ? ` (${q.height}p)` : ""),
     }, historyEntry(item, q?.height));
+    const cut = progress.get(item.key)?.text?.startsWith("Listo") && cutOf(item, q);
+    if (cut) {
+      await cuts.remove(cut.id);
+      offscreen({ type: "cleanup", jobId: cut.id }).catch(() => {});
+    }
   } else announce(progress.get(item.key)?.text);
 }
 
@@ -1035,13 +1105,14 @@ async function askIfRepeated(tabId, video, run) {
 async function downloadItem(tabId, item, again = false) {
   if (item.drm) return notice(tabId, "Este video está protegido con DRM y no se puede descargar.", "err");
   if (isBusy(progress.get(item.key)?.text)) return notice(tabId, "Este video ya se está descargando.", "ok");
-  if (!again && (await askIfRepeated(tabId, item, () => downloadItem(tabId, item, true)))) return;
+  const cut = cutOf(item);
+  if (!again && !cut && (await askIfRepeated(tabId, item, () => downloadItem(tabId, item, true)))) return;
   if (item.kind === "direct") {
     await downloadDirect(item, false);
     return notice(tabId, "Descarga iniciada. Mírala en las descargas de Chrome.", "ok");
   }
-  // Best quality, which is the first one.
-  return followOnPage(tabId, item.key, downloadStream(item, false, item.qualities?.[0]?.index ?? null), item.live, true);
+  // Best quality, which is the first one, or the one that was cut.
+  return followOnPage(tabId, item.key, downloadStream(item, false, cuts.qualityIn(item, cut?.q)?.index ?? item.qualities?.[0]?.index ?? null), item.live, true);
 }
 
 // Reads a page with yt-dlp and downloads its video in the best quality. False if there is none.
@@ -1146,7 +1217,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const items = visibleItems(msg.tabId)
         .sort((a, b) => (b.duration || 0) - (a.duration || 0) || (b.size || 0) - (a.size || 0))
         .map((i) => ({ ...i, progress: progress.get(i.key)?.text || null, saved: savedFiles.get(i.key) || null }));
-      for (const i of items) i.repeat = await repeatOf(history, i);
+      for (const i of items) {
+        i.repeat = await repeatOf(history, i);
+        const cut = !isBusy(i.progress) && cutOf(i);
+        if (cut) i.cut = { id: cut.id, percent: cut.percent, height: cut.q?.height, quality: cuts.qualityIn(i, cut.q)?.index ?? null };
+      }
       const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
       let page = pageInfo.get(msg.tabId);
       if (page && page.url !== tab?.url) page = null; // the tab moved to another video
@@ -1212,6 +1287,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     }
     if (msg.type === "clearHistory") {
       await library.clearHistory();
+      return { ok: true };
+    }
+    if (msg.type === "resume") return resumeCut(msg.id) ? { ok: true, background: true } : { ok: false, error: "Esa descarga ya no se puede continuar." };
+    if (msg.type === "discardCut") {
+      await discardCut(msg.id);
       return { ok: true };
     }
     if (msg.type === "settings") return library.getSettings();
